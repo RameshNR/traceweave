@@ -8,6 +8,18 @@
     <!-- <description> comes from src/main/plugin-description.html (see build.gradle.kts). -->
 
     <change-notes><![CDATA[
+<h3>1.6.0</h3>
+<ul>
+  <li><b>Debugger Points</b> (new tab): the debugger's breakpoints in groups and sub-groups, named and ordered, each on
+      or off with a check box; where values saved at each point go in Debug Data; an active group for new breakpoints;
+      All Flows (Flow › Groups › points); Export and Import.</li>
+  <li><b>Groups and sub-groups</b> in the Flow tab (Groups button, drag lines onto a group) and in Debug Data, with an
+      active group new lines and values go to. The Flow Diagram frames each group's classes; Groups ▾ → Arrange by
+      Group puts each group's classes together.</li>
+  <li>One name for a flow everywhere, and the same Flow ▾ menu in Flow, Debug Data and Debugger Points; All Flows in
+      Debug Data shows every flow's values or only the active flow's.</li>
+  <li>Debug Data: double-click a value or line to open its code; rows stay open or closed as you left them.</li>
+</ul>
 <h3>1.5.0</h3>
 <ul>
   <li>License: all rights reserved (no longer MIT). Installing and using the plugin is allowed; copying, changing or

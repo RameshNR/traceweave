@@ -41,6 +41,10 @@ public final class FlowStore implements PersistentStateComponent<FlowStore.State
         public String color = "";
         /** Its calls marked as expected (FlowSync links): a check tells the ones the code doesn't make any more. */
         public List<String> expectedCalls = new ArrayList<>();
+        /** Its groups of lines (in their order; "Group 1/Sub" is a sub-group; a group stays while it is empty). */
+        public List<String> groups = new ArrayList<>();
+        /** The group new lines go to ("" = none). */
+        public String target = "";
 
         public Flow() {}
 
@@ -179,6 +183,7 @@ public final class FlowStore implements PersistentStateComponent<FlowStore.State
     /** Adds the entry at the top or bottom unless file + line is already stored. */
     public boolean add(FlowEntry entry, boolean atTop) {
         if (contains(entry.fileUrl, entry.line)) return false;
+        intoTarget(entry);
         int position = atTop ? 0 : lines().size();
         lines().add(position, entry);
         record(new Change("Add " + describe(entry), true, List.of(entry), List.of(position), null));
@@ -196,6 +201,7 @@ public final class FlowStore implements PersistentStateComponent<FlowStore.State
         int base = atTop ? 0 : lines().size();
         for (FlowEntry e : entries) {
             if (contains(e.fileUrl, e.line) || added.stream().anyMatch(a -> a.line == e.line && a.fileUrl.equals(e.fileUrl))) continue;
+            intoTarget(e);
             lines().add(base + added.size(), e);
             positions.add(base + added.size());
             added.add(e);
@@ -218,6 +224,7 @@ public final class FlowStore implements PersistentStateComponent<FlowStore.State
         List<Integer> positions = new ArrayList<>();
         for (FlowEntry e : entries) {
             if (contains(e.fileUrl, e.line) || added.stream().anyMatch(a -> a.line == e.line && a.fileUrl.equals(e.fileUrl))) continue;
+            if (e.group == null || e.group.isEmpty()) e.group = anchor.group == null ? "" : anchor.group; // in the line's group
             int pos = at + 1 + added.size();
             lines().add(pos, e);
             positions.add(pos);
@@ -767,6 +774,121 @@ public final class FlowStore implements PersistentStateComponent<FlowStore.State
 
     public void setTag(Collection<FlowEntry> entries, @Nullable FlowTag tag) {
         for (FlowEntry e : entries) e.tag = tag == null ? "" : tag.id;
+        fire();
+    }
+
+    // ---------- groups of lines ("Group/Sub") ----------
+
+    /** A new line without a group goes to the flow's chosen group. */
+    private void intoTarget(FlowEntry e) {
+        if ((e.group == null || e.group.isEmpty()) && !getTarget().isEmpty()) e.group = getTarget();
+    }
+
+    /** The active flow's groups, a group's parents before it. */
+    public List<String> groups() {
+        List<String> out = new ArrayList<>();
+        Flow f = active();
+        if (f.groups == null) f.groups = new ArrayList<>();
+        for (String g : f.groups) addWithParents(out, g);
+        for (FlowEntry e : f.entries) addWithParents(out, e.group);
+        return out;
+    }
+
+    private static void addWithParents(List<String> out, String path) {
+        if (path == null || path.isEmpty() || out.contains(path)) return;
+        addWithParents(out, FlowDebugStore.parentOf(path));
+        if (!out.contains(path)) out.add(path);
+    }
+
+    /** The group new lines go to ("" = none, or it is gone). */
+    public String getTarget() {
+        String t = active().target;
+        return t == null || t.isEmpty() || !groups().contains(t) ? "" : t;
+    }
+
+    public void setTarget(String group) {
+        active().target = group == null ? "" : group;
+        fire();
+    }
+
+    public boolean addGroup(String path) {
+        if (path == null || path.isBlank() || groups().contains(path)) return false;
+        if (active().groups == null) active().groups = new ArrayList<>();
+        active().groups.add(path);
+        fire();
+        return true;
+    }
+
+    /** Puts lines into a group ("" = out of their groups). */
+    public void setGroup(Collection<FlowEntry> entries, String group) {
+        String g = group == null ? "" : group;
+        if (!g.isEmpty() && !groups().contains(g)) active().groups.add(g);
+        for (FlowEntry e : entries) e.group = g;
+        fire();
+    }
+
+    /** Renames (or moves, by its path) a group with its sub-groups and lines. */
+    public void renameGroup(String old, String now) {
+        if (now == null || now.isBlank() || now.equals(old) || FlowDebugStore.within(now, old)) return;
+        Flow f = active();
+        for (String up = FlowDebugStore.parentOf(old); !up.isEmpty(); up = FlowDebugStore.parentOf(up)) {
+            if (!f.groups.contains(up)) f.groups.add(up); // the groups it was in stay
+        }
+        List<String> g = new ArrayList<>();
+        for (String x : f.groups) g.add(FlowDebugStore.within(x, old) ? now + x.substring(old.length()) : x);
+        if (!g.contains(now)) g.add(now);
+        f.groups = new ArrayList<>(new java.util.LinkedHashSet<>(g));
+        for (FlowEntry e : f.entries) if (FlowDebugStore.within(e.group, old)) e.group = now + e.group.substring(old.length());
+        if (FlowDebugStore.within(f.target, old)) f.target = now + f.target.substring(old.length());
+        fire();
+    }
+
+    /** Moves a group into another one ("" = to the top). */
+    public void moveGroupInto(String group, String into) {
+        if (FlowDebugStore.within(into, group)) return;
+        String now = into.isEmpty() ? FlowDebugStore.leafOf(group) : into + FlowDebugStore.SEP + FlowDebugStore.leafOf(group);
+        if (!now.equals(group)) renameGroup(group, now);
+    }
+
+    /** Ungroup: the group goes; its lines and sub-groups go up into the group it was in. */
+    public void deleteGroup(String group) {
+        Flow f = active();
+        String up = FlowDebugStore.parentOf(group);
+        String base = up.isEmpty() ? "" : up + FlowDebugStore.SEP;
+        List<String> g = new ArrayList<>();
+        for (String x : f.groups) {
+            if (x.equals(group)) continue;
+            g.add(FlowDebugStore.within(x, group) ? base + x.substring(group.length() + 1) : x);
+        }
+        f.groups = g;
+        for (FlowEntry e : f.entries) {
+            if (!FlowDebugStore.within(e.group, group)) continue;
+            e.group = e.group.equals(group) ? up : base + e.group.substring(group.length() + 1);
+        }
+        if (group.equals(f.target)) f.target = "";
+        fire();
+    }
+
+    /** Deletes a group, its sub-groups and their lines (the lines to the Recycle Bin, as one step Undo brings back). */
+    public void deleteGroupTree(String group) {
+        Flow f = active();
+        List<FlowEntry> its = f.entries.stream().filter(e -> FlowDebugStore.within(e.group, group)).toList();
+        f.groups.removeIf(x -> FlowDebugStore.within(x, group));
+        if (FlowDebugStore.within(f.target, group)) f.target = "";
+        if (!its.isEmpty()) remove(its);
+        else fire();
+    }
+
+    /** Moves a group one place up (-1) or down (1) among the groups next to it. */
+    public void moveGroup(String group, int by) {
+        List<String> order = groups();
+        List<String> siblings = order.stream().filter(x -> FlowDebugStore.parentOf(x).equals(FlowDebugStore.parentOf(group))).toList();
+        int k = siblings.indexOf(group), m = k + by;
+        if (k < 0 || m < 0 || m >= siblings.size()) return;
+        int i = order.indexOf(group), j = order.indexOf(siblings.get(m));
+        order.set(i, siblings.get(m));
+        order.set(j, group);
+        active().groups = order;
         fire();
     }
 

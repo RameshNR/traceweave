@@ -503,7 +503,28 @@ public final class FlowDiagramDialog {
                 "Give every class, method and line the default look again (notes, calls and positions stay)", this::resetTheme);
         toolbar.addGroup(false, 1, format, resetTheme);
         toolbar.addGroup(false, 0, undo, redo);
-        toolbar.addGroup(false, 1, layout);
+        // the flow's groups: a frame around each group's classes; Arrange by Group puts each group's classes together
+        FlowButton[] groupsRef = {null};
+        FlowButton groups = button("Groups", com.intellij.icons.AllIcons.Nodes.Folder, FlowButton.Style.OUTLINE,
+                "The flow's groups: arrange each group's classes together, or show / hide the group frames", () -> {
+            FlowButton anchor = groupsRef[0];
+            com.example.flowtracker.ui.FlowPopupMenu m = new com.example.flowtracker.ui.FlowPopupMenu().header("GROUPS");
+            m.item(FlowTheme.ICON_LAYOUT, "Arrange by Group", "each group's classes together, apart from the others", null, () -> {
+                diagram.routes.clear();
+                diagram.notePlaces.clear();
+                painter.arrangeByGroup(diagram);
+                changed("Arrange by group");
+            });
+            boolean on = FlowDiagramPainter.showGroupFrames();
+            m.item(on ? com.intellij.icons.AllIcons.Actions.Checked : null, "Show Group Frames", null, null, () -> {
+                FlowDiagramPainter.setShowGroupFrames(!on);
+                canvas.revalidate();
+                canvas.repaint();
+            });
+            m.showBelow(anchor);
+        });
+        groupsRef[0] = groups;
+        toolbar.addGroup(false, 1, layout, groups);
         // Copying and the window's settings sit at the end of the toolbar.
         toolbar.addTrailingGroup(1, copyPng, copySequence);
         toolbar.addTrailingGroup(1, syncButton, settings,
@@ -2909,6 +2930,7 @@ public final class FlowDiagramDialog {
 
         @Override
         public Dimension getPreferredSize() {
+            painter.makeRoomForFrames(diagram); // a frame's top (and name) never off the canvas
             Rectangle2D e = painter.extent(diagram);
             double z = zoom();
             return new Dimension((int) ((Math.max(e.getMaxX(), 600) + 240) * z), (int) ((Math.max(e.getMaxY(), 400) + 200) * z));
@@ -2916,6 +2938,7 @@ public final class FlowDiagramDialog {
 
         @Override
         protected void paintComponent(Graphics g0) {
+            if (painter.makeRoomForFrames(diagram)) revalidate(); // frames moved into view: the size follows
             Graphics2D g = (Graphics2D) g0.create();
             try {
                 FlowDiagramPainter.Palette palette = canvasPalette();

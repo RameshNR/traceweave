@@ -44,6 +44,66 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
         public java.util.Map<String, String> flowTitles = new java.util.HashMap<>();
         /** The groups made in Debug Data's list, in their order (a group stays while it is empty). */
         public List<GroupRef> groups = new ArrayList<>();
+        /** Where new values go in a flow: a group's path ("Group 1/Sub"); none = outside the groups. */
+        public java.util.Map<String, String> targets = new java.util.HashMap<>();
+        /** The list's rows left open (flows, groups, lines), so a change doesn't open or close any. */
+        public List<String> openRows = new ArrayList<>();
+        /** The list shows every flow (on) or only the active one (off), like the Flow tab. */
+        public boolean allFlows = true;
+    }
+
+    public boolean isAllFlows() {
+        return state.allFlows;
+    }
+
+    public void setAllFlows(boolean all) {
+        state.allFlows = all;
+        fire();
+    }
+
+    /** Group paths: "Parent/Child" (a group inside a group). */
+    public static final String SEP = "/";
+
+    /** The group a path is in ("A/B" → "A"; "A" → ""). */
+    public static String parentOf(String path) {
+        int i = path == null ? -1 : path.lastIndexOf(SEP);
+        return i < 0 ? "" : path.substring(0, i);
+    }
+
+    /** A path's own name ("A/B" → "B"). */
+    public static String leafOf(String path) {
+        int i = path == null ? -1 : path.lastIndexOf(SEP);
+        return path == null ? "" : i < 0 ? path : path.substring(i + 1);
+    }
+
+    /** True when {@code path} is {@code group} or inside it. */
+    public static boolean within(@Nullable String path, String group) {
+        return path != null && !group.isEmpty() && (path.equals(group) || path.startsWith(group + SEP));
+    }
+
+    /** The rows left open in the list. */
+    public java.util.Set<String> getOpenRows() {
+        if (state.openRows == null) state.openRows = new ArrayList<>();
+        return new java.util.LinkedHashSet<>(state.openRows);
+    }
+
+    /** Remembers the rows left open (no change event: the list is already as it should be). */
+    public void setOpenRows(java.util.Collection<String> rows) {
+        state.openRows = new ArrayList<>(rows);
+    }
+
+    /** The group new values go to in a flow ("" = none, or the group is gone). */
+    public String getTarget(String flow) {
+        String t = state.targets == null ? null : state.targets.get(flow);
+        return t == null || !groups(flow).contains(t) ? "" : t;
+    }
+
+    /** New values of the flow go to this group ("" = outside the groups). */
+    public void setTarget(String flow, String group) {
+        if (state.targets == null) state.targets = new java.util.HashMap<>();
+        if (group == null || group.isEmpty()) state.targets.remove(flow);
+        else state.targets.put(flow, group);
+        fire();
     }
 
     /** A group of saved values within a flow. Public non-final fields so IntelliJ can save it to XML. */
@@ -67,11 +127,17 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
     /** A flow's groups: the ones made (in their order), then any its values are in that wasn't made here (imported). */
     public List<String> groups(String flow) {
         List<String> out = new ArrayList<>();
-        for (GroupRef g : groupRefs()) if (g.flow.equals(flow) && !out.contains(g.name)) out.add(g.name);
+        for (GroupRef g : groupRefs()) if (g.flow.equals(flow)) addWithParents(out, g.name);
         for (FlowSnapshot s : state.snapshots) {
-            if (s.flowName.equals(flow) && s.group != null && !s.group.isEmpty() && !out.contains(s.group)) out.add(s.group);
+            if (s.flowName.equals(flow) && s.group != null && !s.group.isEmpty()) addWithParents(out, s.group);
         }
         return out;
+    }
+
+    private static void addWithParents(List<String> out, String path) {
+        if (path == null || path.isEmpty() || out.contains(path)) return;
+        addWithParents(out, parentOf(path));
+        if (!out.contains(path)) out.add(path);
     }
 
     /** Adds an (empty) group to a flow; false when it has one of that name. */
@@ -86,23 +152,36 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
     /** Renames a group; its values (also in the Recycle Bin) go with it. */
     public void renameGroup(String flow, String old, String now) {
         String n = now == null ? "" : now.strip();
-        if (n.isEmpty() || n.equals(old)) return;
-        if (groups(flow).contains(n)) { // into a group that exists: the two become one
-            groupRefs().removeIf(g -> g.flow.equals(flow) && g.name.equals(old));
-        } else {
-            boolean found = false;
-            for (GroupRef g : groupRefs()) {
-                if (g.flow.equals(flow) && g.name.equals(old)) {
-                    g.name = n;
-                    found = true;
-                }
-            }
-            if (!found) groupRefs().add(new GroupRef(flow, n));
+        if (n.isEmpty() || n.equals(old) || within(n, old)) return; // not into itself
+        // the groups it was in stay (even when it was the only thing in them)
+        for (String up = parentOf(old); !up.isEmpty(); up = parentOf(up)) {
+            String keep = up;
+            if (groupRefs().stream().noneMatch(g -> g.flow.equals(flow) && g.name.equals(keep))) groupRefs().add(new GroupRef(flow, keep));
         }
+        boolean found = false;
+        List<GroupRef> moved = new ArrayList<>();
+        for (GroupRef g : groupRefs()) {
+            if (!g.flow.equals(flow) || !within(g.name, old)) continue;
+            g.name = n + g.name.substring(old.length());
+            found = true;
+            moved.add(g);
+        }
+        if (!found) groupRefs().add(new GroupRef(flow, n));
+        // into a group that exists: the two become one (no name twice)
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        groupRefs().removeIf(g -> g.flow.equals(flow) && !seen.add(g.name));
         for (List<FlowSnapshot> list : List.of(state.snapshots, state.deleted)) {
-            for (FlowSnapshot s : list) if (s.flowName.equals(flow) && old.equals(s.group)) s.group = n;
+            for (FlowSnapshot s : list) if (s.flowName.equals(flow) && within(s.group, old)) s.group = n + s.group.substring(old.length());
         }
+        if (state.targets != null && within(state.targets.get(flow), old)) state.targets.put(flow, n + state.targets.get(flow).substring(old.length()));
         fire();
+    }
+
+    /** Moves a group (with its sub-groups and values) into another group of the flow ("" = to the top). */
+    public void moveGroupInto(String flow, String group, String into) {
+        if (within(into, group)) return; // not into itself
+        String now = into.isEmpty() ? leafOf(group) : into + SEP + leafOf(group);
+        if (!now.equals(group)) renameGroup(flow, group, now);
     }
 
     /** Locks values (nothing in them can be changed) or unlocks them. */
@@ -131,20 +210,40 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
 
     /** Takes a group away; its values stay in the flow, outside any group. */
     public void deleteGroup(String flow, String name) {
+        String up = parentOf(name);
         groupRefs().removeIf(g -> g.flow.equals(flow) && g.name.equals(name));
-        for (List<FlowSnapshot> list : List.of(state.snapshots, state.deleted)) {
-            for (FlowSnapshot s : list) if (s.flowName.equals(flow) && name.equals(s.group)) s.group = "";
+        for (GroupRef g : groupRefs()) {
+            if (g.flow.equals(flow) && within(g.name, name)) g.name = (up.isEmpty() ? "" : up + SEP) + g.name.substring(name.length() + 1);
         }
+        for (List<FlowSnapshot> list : List.of(state.snapshots, state.deleted)) {
+            for (FlowSnapshot s : list) {
+                if (!s.flowName.equals(flow) || !within(s.group, name)) continue;
+                s.group = s.group.equals(name) ? up : (up.isEmpty() ? "" : up + SEP) + s.group.substring(name.length() + 1);
+            }
+        }
+        if (state.targets != null && name.equals(state.targets.get(flow))) state.targets.remove(flow);
+        fire();
+    }
+
+    /** Takes a group and its sub-groups away (their values were deleted first; in the bin they keep no group). */
+    public void deleteGroupTree(String flow, String name) {
+        groupRefs().removeIf(g -> g.flow.equals(flow) && within(g.name, name));
+        for (List<FlowSnapshot> list : List.of(state.snapshots, state.deleted)) {
+            for (FlowSnapshot s : list) if (s.flowName.equals(flow) && within(s.group, name)) s.group = "";
+        }
+        if (state.targets != null && within(state.targets.get(flow), name)) state.targets.remove(flow);
         fire();
     }
 
     /** Moves a group one place up (-1) or down (1) among its flow's groups. */
     public void moveGroup(String flow, String name, int by) {
         List<String> order = groups(flow);
-        int i = order.indexOf(name), j = i + by;
-        if (i < 0 || j < 0 || j >= order.size()) return;
-        order.remove(i);
-        order.add(j, name);
+        List<String> siblings = order.stream().filter(g -> parentOf(g).equals(parentOf(name))).toList();
+        int k = siblings.indexOf(name), m = k + by;
+        if (k < 0 || m < 0 || m >= siblings.size()) return;
+        int i = order.indexOf(name), j = order.indexOf(siblings.get(m));
+        order.set(i, siblings.get(m));
+        order.set(j, name);
         groupRefs().removeIf(g -> g.flow.equals(flow));
         for (String g : order) groupRefs().add(new GroupRef(flow, g));
         fire();
@@ -171,8 +270,7 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
 
     /** The name Debug Data shows for a flow (its own, else the Flow tab's). */
     public String title(String flow) {
-        String t = state.flowTitles == null ? null : state.flowTitles.get(flow);
-        return t == null || t.isBlank() ? flow : t;
+        return flow; // one name everywhere: the Flow tab's (renamed in any window, renamed in all)
     }
 
     /** Renames a flow in Debug Data only (the Flow tab keeps its name). */
@@ -188,10 +286,9 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
      * here (the two aren't renamed together).
      */
     public void flowRenamedInFlowTab(String old, String now) {
-        if (state.flowTitles == null) state.flowTitles = new java.util.HashMap<>();
-        String shown = title(old);
-        state.flowTitles.remove(old);
-        if (!shown.equals(now)) state.flowTitles.put(now, shown);
+        if (state.flowTitles != null) state.flowTitles.clear(); // no names of Debug Data's own any more
+        if (state.targets != null && state.targets.containsKey(old)) state.targets.put(now, state.targets.remove(old));
+        for (GroupRef g : groupRefs()) if (g.flow.equals(old)) g.flow = now;
         renameFlow(old, now);
         fire();
     }
@@ -221,8 +318,12 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
     }
 
     private String passFor(FlowSnapshot s) {
-        String key = lineKey(s);
-        FlowSnapshot last = latestAt(s);
+        String key = lineKey(s), group = s.group == null ? "" : s.group;
+        FlowSnapshot last = null; // the line's newest value in the same group
+        for (FlowSnapshot x : state.snapshots) {
+            if (x != s && lineKey(x).equals(key) && group.equals(x.group == null ? "" : x.group)
+                    && (last == null || x.savedAt > last.savedAt)) last = x;
+        }
         if (last == null) return UUID.randomUUID().toString();
         String latest = last.pass == null ? "" : last.pass;
         for (FlowSnapshot x : state.snapshots) {
@@ -329,16 +430,36 @@ public final class FlowDebugStore implements PersistentStateComponent<FlowDebugS
     }
 
     public void add(FlowSnapshot s) {
+        prepare(s);
+        state.snapshots.add(0, s);
+        fire();
+    }
+
+    /** Captured values (Capture Data): each placed as a value saved by hand is, then one change event. */
+    public void addNew(List<FlowSnapshot> list) {
+        if (list.isEmpty()) return;
+        for (FlowSnapshot s : list) {
+            prepare(s);
+            state.snapshots.add(0, s);
+        }
+        fire();
+    }
+
+    /** A new value's id, time, group (the flow's chosen one, else its line's) and pass. */
+    private void prepare(FlowSnapshot s) {
         if (s.id.isEmpty()) s.id = UUID.randomUUID().toString();
         if (s.savedAt == 0) s.savedAt = System.currentTimeMillis();
         if (s.pass == null || s.pass.isEmpty()) {
-            // the line's latest row in the flow: the new value joins its group, and its pass unless the variable is in it
-            FlowSnapshot latest = latestAt(s);
-            if (latest != null && (s.group == null || s.group.isEmpty())) s.group = latest.group == null ? "" : latest.group;
+            String target = getTarget(s.flowName);
+            if ((s.group == null || s.group.isEmpty()) && !target.isEmpty()) {
+                s.group = target; // the group chosen for new values ("New Values Go Here")
+            } else {
+                // the line's latest row in the flow: the new value joins its group, and its pass unless the variable is in it
+                FlowSnapshot latest = latestAt(s);
+                if (latest != null && (s.group == null || s.group.isEmpty())) s.group = latest.group == null ? "" : latest.group;
+            }
             s.pass = passFor(s);
         }
-        state.snapshots.add(0, s);
-        fire();
     }
 
     /** Adds imported values among the saved ones, in saving order (newest first). */

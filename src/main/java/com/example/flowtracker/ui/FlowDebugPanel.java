@@ -265,6 +265,13 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
         JPanel flowBox = new JPanel(new java.awt.GridBagLayout());
         flowBox.setOpaque(false);
         flowBox.add(flowsButton);
+        // every flow's values, or only the active flow's (as the Flow tab shows one flow)
+        com.intellij.ui.components.JBCheckBox allFlows = new com.intellij.ui.components.JBCheckBox("All Flows", store.isAllFlows());
+        allFlows.setOpaque(false);
+        allFlows.setToolTipText("On: the values of every flow. Off: only the active flow's (pick it with the Flow button)");
+        allFlows.addActionListener(e -> store.setAllFlows(allFlows.isSelected()));
+        flowBox.add(allFlows, new java.awt.GridBagConstraints(1, 0, 1, 1, 0, 0, java.awt.GridBagConstraints.WEST,
+                java.awt.GridBagConstraints.NONE, JBUI.insetsLeft(10), 0, 0));
         searchRow.add(flowBox, BorderLayout.WEST);
         searchRow.add(search, BorderLayout.CENTER);
         // the search option and Layout (where the list and the value go) at the top right
@@ -296,6 +303,23 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
 
         snapshots.setRootVisible(false);
         snapshots.setShowsRootHandles(true);
+        snapshots.addTreeExpansionListener(new javax.swing.event.TreeExpansionListener() {
+            @Override public void treeExpanded(javax.swing.event.TreeExpansionEvent e) { rowOpened(e.getPath(), true); }
+            @Override public void treeCollapsed(javax.swing.event.TreeExpansionEvent e) { rowOpened(e.getPath(), false); }
+        });
+        // double-click: a value or a line opens its code; a flow or a group opens / closes
+        snapshots.setToggleClickCount(0);
+        snapshots.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.getClickCount() != 2 || !javax.swing.SwingUtilities.isLeftMouseButton(e)) return;
+                TreePath p = snapshots.getPathForLocation(e.getX(), e.getY());
+                if (p == null) return;
+                Object o = ((DefaultMutableTreeNode) p.getLastPathComponent()).getUserObject();
+                if (o instanceof FlowSnapshot || o instanceof Group g && g.lineKey() != null) openLine(o);
+                else if (snapshots.isExpanded(p)) snapshots.collapsePath(p);
+                else snapshots.expandPath(p);
+            }
+        });
         // Ctrl+click to leave a row out: the rows it is in (its line, group, flow) are left out too, since picking them
         // takes everything inside (Delete would delete what was left out)
         snapshots.addTreeSelectionListener(e -> {
@@ -642,6 +666,17 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
     /** Lock / unlock the value shown (it shows its state). */
     private final FlowButton lockButton = new FlowButton("", AllIcons.Ide.Readwrite, FlowButton.Style.OUTLINE);
 
+    /** A row opened or closed by the user: remembered (also after the IDE restarts). */
+    private void rowOpened(TreePath path, boolean open) {
+        if (reloading || restoringRows) return;
+        String key = rowKey(((DefaultMutableTreeNode) path.getLastPathComponent()).getUserObject());
+        if (key == null) return;
+        java.util.Set<String> rows = store.getOpenRows();
+        if (open) rows.add(key);
+        else rows.remove(key);
+        store.setOpenRows(rows);
+    }
+
     /** True while rows are left out of the selection because one inside them was. */
     private boolean narrowing;
 
@@ -669,9 +704,12 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
         DefaultMutableTreeNode root = new DefaultMutableTreeNode();
         // flow -> group ("" = none) -> line -> values; a flow's groups first (as made), then the lines outside them
         Map<String, Map<String, Map<String, List<FlowSnapshot>>>> groups = new LinkedHashMap<>();
-        if (!showingBin) for (String f : flows.getFlowNames()) groups.put(f, groupsOf(f));
+        boolean onlyActive = !store.isAllFlows();
+        String activeFlow = flows.getActiveFlowName();
+        if (!showingBin) for (String f : flows.getFlowNames()) if (!onlyActive || f.equals(activeFlow)) groups.put(f, groupsOf(f));
         Map<String, FlowSnapshot> firstOfLine = new java.util.HashMap<>();
         for (FlowSnapshot s : showingBin ? store.getDeleted() : store.getSnapshots()) {
+            if (onlyActive && !s.flowName.equals(activeFlow)) continue; // All Flows off: the active flow's values only
             String key = FlowDebugStore.passKey(s);
             String flow = s.flowName.isEmpty() ? "(no flow)" : s.flowName;
             String group = s.group == null ? "" : s.group;
@@ -691,19 +729,37 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
             newest.forEach((line, s) -> current.add((s.group == null ? "" : s.group) + "|" + FlowDebugStore.passKey(s)));
         }
         groups.forEach((flow, byGroup) -> {
+            String target = showingBin ? "" : store.getTarget(flow);
             DefaultMutableTreeNode f = new DefaultMutableTreeNode(new Group(store.title(flow), true, flow, null, flow.equals(active), null));
+            // groups inside groups ("Group 1/Sub"): a group's sub-groups first, then its lines
+            Map<String, DefaultMutableTreeNode> made = new java.util.HashMap<>();
+            for (String group : byGroup.keySet()) {
+                if (group.isEmpty()) continue; // after the groups
+                groupNode(f, flow, group, made, flow.equals(active) && group.equals(target));
+            }
             byGroup.forEach((group, lines) -> {
-                if (group.isEmpty()) return; // after the groups
-                DefaultMutableTreeNode g = new DefaultMutableTreeNode(new Group(group, false, flow, null, false, group));
-                addLines(g, flow, group, lines, firstOfLine);
-                f.add(g);
+                if (!group.isEmpty()) addLines(made.get(group), flow, group, lines, firstOfLine);
             });
             Map<String, List<FlowSnapshot>> loose = byGroup.get("");
             if (loose != null) addLines(f, flow, "", loose, firstOfLine);
             root.add(f);
         });
         snapshots.setModel(new DefaultTreeModel(root));
-        TreeUtil.expandAll(snapshots);
+        // the rows the user left open stay open; the others stay closed (nothing opens by itself)
+        java.util.Set<String> open = store.getOpenRows();
+        java.util.List<DefaultMutableTreeNode> toOpen = new ArrayList<>();
+        java.util.Enumeration<javax.swing.tree.TreeNode> every = root.breadthFirstEnumeration();
+        while (every.hasMoreElements()) {
+            DefaultMutableTreeNode n = (DefaultMutableTreeNode) every.nextElement();
+            String key = rowKey(n.getUserObject());
+            if (key != null && open.contains(key)) toOpen.add(n);
+        }
+        restoringRows = true;
+        try {
+            for (DefaultMutableTreeNode n : toOpen) snapshots.expandPath(new TreePath(n.getPath()));
+        } finally {
+            restoringRows = false;
+        }
         flowsSeen = flows.getFlowNames() + "#" + flows.getActiveFlowIndex();
         if (selected != null) {
             DefaultMutableTreeNode node = TreeUtil.findNodeWithObject(root, selected);
@@ -723,6 +779,50 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
                 : n + (n == 1 ? " saved value" : " saved values") + ". Double-click a field to edit it.");
         if (!search.getText().isBlank()) runSearch();
         updateButtons();
+    }
+
+    /** A group's row (and the rows of the groups it is in, made first), under its flow. */
+    private static DefaultMutableTreeNode groupNode(DefaultMutableTreeNode flowRow, String flow, String path,
+                                                    Map<String, DefaultMutableTreeNode> made, boolean target) {
+        DefaultMutableTreeNode there = made.get(path);
+        if (there != null) return there;
+        String up = FlowDebugStore.parentOf(path);
+        DefaultMutableTreeNode parent = up.isEmpty() ? flowRow : groupNode(flowRow, flow, up, made, false);
+        DefaultMutableTreeNode n = new DefaultMutableTreeNode(new Group(FlowDebugStore.leafOf(path), false, flow, null, target, path));
+        parent.add(n);
+        made.put(path, n);
+        return n;
+    }
+
+    /** True while the list opens the rows the user had open (that isn't the user opening them). */
+    private boolean restoringRows;
+
+    /** A row's key for remembering it is open: its flow, group or line. */
+    private static @Nullable String rowKey(Object o) {
+        if (!(o instanceof Group g)) return null;
+        if (g.flow()) return "F|" + g.flowName();
+        if (g.isGroup()) return "G|" + g.flowName() + "|" + g.group();
+        return "L|" + g.flowName() + "|" + g.group() + "|" + g.lineKey();
+    }
+
+    /** Opens a saved value's line (or a line row's) in the editor. */
+    private void openLine(@Nullable Object o) {
+        FlowSnapshot s = o instanceof FlowSnapshot x ? x : null;
+        if (o instanceof Group g && g.lineKey() != null) {
+            for (FlowSnapshot x : showingBin ? store.getDeleted() : store.getSnapshots()) {
+                if (FlowDebugStore.passKey(x).equals(g.lineKey())) {
+                    s = x;
+                    break;
+                }
+            }
+        }
+        if (s == null || s.fileUrl.isEmpty()) return;
+        com.intellij.openapi.vfs.VirtualFile file = com.intellij.openapi.vfs.VirtualFileManager.getInstance().findFileByUrl(s.fileUrl);
+        if (file == null) {
+            status.setText(s.fileName + " isn't in this project (any more).");
+            return;
+        }
+        new com.intellij.openapi.fileEditor.OpenFileDescriptor(project, file, Math.max(0, s.line - 1), 0).navigate(true);
     }
 
     /** A flow's groups (empty, in their order: the list shows them even without values). */
@@ -818,17 +918,12 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
     /** The flow picker: the Flow tab's flows popup (click to switch, drag to reorder), then this flow's actions. */
     private void flowsMenu() {
         String flow = flows.getActiveFlowName();
-        List<FlowMenuPopup.Item> items = new ArrayList<>();
-        items.add(new FlowMenuPopup.Item("New Flow…", AllIcons.General.Add, true, this::newFlow));
-        items.add(new FlowMenuPopup.Item("Rename Flow…", AllIcons.Actions.Edit, true, () -> renameFlow(flow)));
-        items.add(new FlowMenuPopup.Item("Delete Flow…", FlowTheme.ICON_DELETE, true, () -> deleteFlow(flow)));
-        items.add(new FlowMenuPopup.Item("Delete Flows…", FlowTheme.ICON_DELETE, true, this::deleteFlows));
-        items.add(null);
-        items.add(new FlowMenuPopup.Item("New Group…", AllIcons.Nodes.Folder, true, () -> newGroup(flow, false)));
-        items.add(null);
-        items.add(new FlowMenuPopup.Item("Export the Flow's Values…", FlowTheme.ICON_EXPORT, true, () -> exportFlow(flow)));
-        items.add(new FlowMenuPopup.Item("Import Values into the Flow…", FlowTheme.ICON_IMPORT, true, () -> importInto(flow)));
-        FlowMenuPopup.show(flows, flowsButton, items, store::title);
+        // the Flow tab's menu (New, Rename, Delete, Export, Import…: the same flows everywhere), then Debug Data's own
+        List<FlowMenuPopup.Item> extra = new ArrayList<>();
+        extra.add(new FlowMenuPopup.Item("New Group…", AllIcons.Nodes.Folder, true, () -> newGroup(flow, false)));
+        extra.add(new FlowMenuPopup.Item("Export the Flow's Values…", FlowTheme.ICON_EXPORT, true, () -> exportFlow(flow)));
+        extra.add(new FlowMenuPopup.Item("Import Values into the Flow…", FlowTheme.ICON_IMPORT, true, () -> importInto(flow)));
+        FlowToolWindowFactory.showFlowMenu(project, flows, flowsButton, extra);
     }
 
     private void showFlowName() {
@@ -870,11 +965,11 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
     private void renameFlow(String flow) {
         int index = flows.getFlowNames().indexOf(flow);
         String shown = store.title(flow);
-        String name = Messages.showInputDialog(project, "New name of the flow “" + shown + "” in Debug Data (the Flow tab keeps its name):",
+        String name = Messages.showInputDialog(project, "New name of the flow “" + shown + "” (in every window):",
                 "Rename Flow", null, shown, null);
         if (name == null || name.isBlank() || name.strip().equals(shown)) return;
         if (index >= 0) {
-            store.setTitle(flow, name); // Debug Data's name only: the Flow tab's flow keeps its name
+            flows.renameFlowAt(index, name.strip()); // the flow itself: Flow, Debug Data and Debugger Points show the new name
         } else {
             store.renameFlow(flow, name.strip()); // values of a flow the Flow tab doesn't have (e.g. imported)
         }
@@ -967,32 +1062,70 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
 
     /** New Group: an empty group in a flow (with values picked, they go in it). */
     private void newGroup(String flow, boolean takePicked) {
-        String name = Messages.showInputDialog(project, "Name of the new group in “" + store.title(flow) + "”:", "New Group", null,
-                uniqueGroup(flow), null);
+        newGroup(flow, "", takePicked);
+    }
+
+    /** New Group (in a flow) or New Sub-Group (in a group: {@code parent} is its path). */
+    private void newGroup(String flow, String parent, boolean takePicked) {
+        String where = parent.isEmpty() ? "“" + store.title(flow) + "”" : "the group “" + FlowDebugStore.leafOf(parent) + "”";
+        String name = Messages.showInputDialog(project, "Name of the new group in " + where + ":", parent.isEmpty() ? "New Group" : "New Sub-Group",
+                null, uniqueGroup(flow, parent), null);
         if (name == null || name.isBlank()) return;
+        String leaf = name.strip().replace(FlowDebugStore.SEP, "-"); // "/" separates a group from its sub-groups
+        String path = parent.isEmpty() ? leaf : parent + FlowDebugStore.SEP + leaf;
         List<FlowSnapshot> picked = takePicked ? draggedValues() : List.of();
-        if (!store.addGroup(flow, name) && !store.groups(flow).contains(name.strip())) return;
-        if (!picked.isEmpty()) store.moveTo(picked, flow, name.strip(), null);
-        status.setText("Added the group “" + name.strip() + "”" + (picked.isEmpty() ? ": drag values onto it." : " with "
+        if (!store.addGroup(flow, path) && !store.groups(flow).contains(path)) return;
+        if (!picked.isEmpty()) store.moveTo(picked, flow, path, null);
+        status.setText("Added the group “" + leaf + "”" + (picked.isEmpty() ? ": drag values or groups onto it." : " with "
                 + picked.size() + (picked.size() == 1 ? " value." : " values.")));
     }
 
-    private String uniqueGroup(String flow) {
+    private String uniqueGroup(String flow, String parent) {
         List<String> have = store.groups(flow);
-        for (int i = 1; ; i++) if (!have.contains("Group " + i)) return "Group " + i;
+        String base = parent.isEmpty() ? "" : parent + FlowDebugStore.SEP;
+        for (int i = 1; ; i++) if (!have.contains(base + "Group " + i)) return "Group " + i;
     }
 
     private void renameGroup(@Nullable Group g) {
         if (g == null || !g.isGroup()) return;
-        String now = Messages.showInputDialog(project, "New name of the group “" + g.group() + "”:", "Rename Group", null, g.group(), null);
+        String leaf = FlowDebugStore.leafOf(g.group());
+        String now = Messages.showInputDialog(project, "New name of the group “" + leaf + "”:", "Rename Group", null, leaf, null);
         if (now == null || now.isBlank()) return;
-        store.renameGroup(g.flowName(), g.group(), now);
+        String up = FlowDebugStore.parentOf(g.group());
+        String clean = now.strip().replace(FlowDebugStore.SEP, "-");
+        store.renameGroup(g.flowName(), g.group(), up.isEmpty() ? clean : up + FlowDebugStore.SEP + clean);
+    }
+
+    /** New Values Go Here on a group: what is saved next in its flow goes into it (the flow becomes the active one). */
+    private void newValuesInto(@Nullable Group g) {
+        if (g == null || !g.isGroup()) return;
+        int i = flows.getFlowNames().indexOf(g.flowName());
+        if (i >= 0 && i != flows.getActiveFlowIndex()) flows.switchFlow(i);
+        store.setTarget(g.flowName(), g.group());
+        status.setText("Active group: “" + FlowDebugStore.leafOf(g.group()) + "” in “" + store.title(g.flowName()) + "”: new values go there.");
+    }
+
+    /** Copies of a group's values (and its sub-groups) into a group of a flow, each in the same place below it. */
+    private void copyGroupTree(List<FlowSnapshot> values, String fromFlow, String from, String toFlow, String to) {
+        store.addGroup(toFlow, to);
+        for (String sub : store.groups(fromFlow)) {
+            if (FlowDebugStore.within(sub, from) && !sub.equals(from)) store.addGroup(toFlow, to + sub.substring(from.length()));
+        }
+        Map<String, List<FlowSnapshot>> byGroup = new LinkedHashMap<>();
+        for (FlowSnapshot x : values) {
+            String g = x.group == null ? "" : x.group;
+            String now = FlowDebugStore.within(g, from) ? to + g.substring(from.length()) : to;
+            byGroup.computeIfAbsent(now, k -> new ArrayList<>()).add(x);
+        }
+        byGroup.forEach((group, list) -> paste(list, toFlow, group, false, List.of(), true));
     }
 
     private void ungroup(@Nullable Group g) {
         if (g == null || !g.isGroup()) return;
         store.deleteGroup(g.flowName(), g.group());
-        status.setText("Ungrouped “" + g.group() + "”: its values stay in the flow.");
+        String up = FlowDebugStore.parentOf(g.group());
+        status.setText("Ungrouped “" + FlowDebugStore.leafOf(g.group()) + "”: its values and groups stay in "
+                + (up.isEmpty() ? "the flow." : "“" + FlowDebugStore.leafOf(up) + "”."));
     }
 
     /** Move to Group: a group of the picked values' flow (or a new one, or none). */
@@ -1087,13 +1220,23 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
             FlowSnapshot before = (FlowSnapshot) t[2];
             List<FlowSnapshot> moving = new ArrayList<>(dragging);
             Group g = draggingGroup;
+            // a group dropped on a group of its flow goes inside it; on its own flow, to the top
+            if (g != null && before == null && flow.equals(g.flowName())) {
+                if (FlowDebugStore.within(group, g.group())) return false; // not into itself
+                store.moveGroupInto(flow, g.group(), group);
+                status.setText("Moved the group “" + FlowDebugStore.leafOf(g.group()) + "” "
+                        + (group.isEmpty() ? "to the top of the flow." : "into “" + FlowDebugStore.leafOf(group) + "”."));
+                return true;
+            }
             // a group dropped on another flow goes there as a group (with its name)
-            if (g != null && group.isEmpty() && before == null && !flow.equals(g.flowName())) {
+            if (g != null && before == null && !flow.equals(g.flowName())) {
+                String to = (group.isEmpty() ? "" : group + FlowDebugStore.SEP) + FlowDebugStore.leafOf(g.group());
+                List<String> subs = store.groups(g.flowName()).stream().filter(x -> FlowDebugStore.within(x, g.group())).toList();
                 List<FlowSnapshot> its = store.getSnapshots().stream()
-                        .filter(s -> s.flowName.equals(g.flowName()) && g.group().equals(s.group)).toList();
-                store.addGroup(flow, g.group());
-                store.moveTo(its, flow, g.group(), null);
-                store.deleteGroup(g.flowName(), g.group());
+                        .filter(s -> s.flowName.equals(g.flowName()) && FlowDebugStore.within(s.group, g.group())).toList();
+                for (String sub : subs) store.addGroup(flow, to + sub.substring(g.group().length()));
+                for (FlowSnapshot x : its) store.moveTo(List.of(x), flow, to + x.group.substring(g.group().length()), null);
+                store.deleteGroupTree(g.flowName(), g.group());
                 status.setText("Moved the group “" + g.group() + "” to “" + store.title(flow) + "”.");
                 return true;
             }
@@ -1120,6 +1263,7 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
         g.add(menuItem("New Values Go Here", null, FlowTheme.ICON_FLOWS, () -> {
             int i = flows.getFlowNames().indexOf(pickedFlow());
             if (i >= 0) flows.switchFlow(i);
+            store.setTarget(pickedFlow(), ""); // into the flow itself, not a group
         }, flowSel));
         g.add(menuItem("Move Up", null, AllIcons.Actions.MoveUp, () -> moveFlow(pickedFlow(), -1), flowSel));
         g.add(menuItem("Move Down", null, AllIcons.Actions.MoveDown, () -> moveFlow(pickedFlow(), 1), flowSel));
@@ -1134,6 +1278,10 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
         }, () -> lineSel.getAsBoolean() && !store.getLineName(selectedGroup().lineKey()).isEmpty()));
         g.addSeparator();
         g.add(menuItem("New Group…", null, AllIcons.Nodes.Folder, () -> newGroup(pickedFlow(), true), () -> !showingBin));
+        g.add(menuItem("New Sub-Group…", null, AllIcons.Nodes.Folder, () -> newGroup(selectedGroup().flowName(), selectedGroup().group(), false), groupSel));
+        g.add(menuItem("Set as Active Group", null, FlowTheme.ICON_FLOWS, () -> newValuesInto(selectedGroup()), groupSel));
+        g.add(menuItem("Clear Active Group", null, null, () -> store.setTarget(pickedFlow(), ""),
+                () -> !showingBin && !store.getTarget(pickedFlow()).isEmpty()));
         g.add(menuItem("Move to Group…", null, AllIcons.Actions.Forward, this::moveToGroup, () -> !showingBin && !draggedValues().isEmpty()));
         g.add(menuItem("Rename Group…", "F2", AllIcons.Actions.Edit, () -> renameGroup(selectedGroup()), groupSel));
         g.add(menuItem("Move Group Up", null, AllIcons.Actions.MoveUp, () -> store.moveGroup(selectedGroup().flowName(), selectedGroup().group(), -1), groupSel));
@@ -2991,10 +3139,11 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
             }
             String[] t = pasteTarget();
             if (c.kind() == Kind.GROUP && c.group() != null) { // a new group ("Group 1 copy") with copies of its values
-                String name = copyName(t[0], c.group().group());
-                store.addGroup(t[0], name);
-                paste(c.values(), t[0], name, false, List.of(), true);
-                status.setText("Pasted the group as “" + name + "” in “" + store.title(t[0]) + "”.");
+                String copied = c.group().group();
+                String into = t[1] == null || t[1].isEmpty() ? "" : t[1] + FlowDebugStore.SEP; // on a group: inside it
+                String name = copyName(t[0], into + FlowDebugStore.leafOf(copied));
+                copyGroupTree(c.values(), c.group().flowName(), copied, t[0], name);
+                status.setText("Pasted the group as “" + FlowDebugStore.leafOf(name) + "” in “" + store.title(t[0]) + "”.");
                 return;
             }
             boolean lines = c.kind() == Kind.LINES;
@@ -3062,11 +3211,10 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
         Group g = draggedGroup();
         if (g != null) {
             String name = copyName(g.flowName(), g.group());
-            store.addGroup(g.flowName(), name);
             List<FlowSnapshot> values = store.getSnapshots().stream()
-                    .filter(x -> x.flowName.equals(g.flowName()) && g.group().equals(x.group)).toList();
-            paste(values, g.flowName(), name, false, List.of(), true);
-            status.setText("Duplicated the group as “" + name + "”.");
+                    .filter(x -> x.flowName.equals(g.flowName()) && FlowDebugStore.within(x.group, g.group())).toList();
+            copyGroupTree(values, g.flowName(), g.group(), g.flowName(), name);
+            status.setText("Duplicated the group as “" + FlowDebugStore.leafOf(name) + "”.");
             return;
         }
         List<FlowSnapshot> values = draggedValues();
@@ -3434,7 +3582,7 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
             return;
         }
         if (!list.isEmpty()) store.delete(list);
-        for (Group g : groupsPicked) store.deleteGroup(g.flowName(), g.group());
+        for (Group g : groupsPicked) store.deleteGroupTree(g.flowName(), g.group());
         status.setText("Moved " + list.size() + (list.size() == 1 ? " value" : " values") + " to the Recycle Bin"
                 + (groupsPicked.isEmpty() ? "." : groupsPicked.size() == 1 ? " and deleted the group “" + groupsPicked.get(0).group() + "”."
                 : " and deleted " + groupsPicked.size() + " groups."));
@@ -3456,15 +3604,15 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
     private void deleteGroup(@Nullable Group g) {
         if (g == null || !g.isGroup()) return;
         List<FlowSnapshot> its = store.getSnapshots().stream()
-                .filter(x -> x.flowName.equals(g.flowName()) && g.group().equals(x.group)).toList();
-        if (!its.isEmpty() && Messages.showYesNoDialog(project, "Delete the group “" + g.group() + "” and its " + its.size()
+                .filter(x -> x.flowName.equals(g.flowName()) && FlowDebugStore.within(x.group, g.group())).toList();
+        if (!its.isEmpty() && Messages.showYesNoDialog(project, "Delete the group “" + FlowDebugStore.leafOf(g.group()) + "” (with its sub-groups) and its " + its.size()
                         + (its.size() == 1 ? " value" : " values") + "? The values go to the Recycle Bin.", "Delete Group",
                 "Delete", "Cancel", Messages.getQuestionIcon()) != Messages.YES) {
             return;
         }
         store.delete(its);
-        store.deleteGroup(g.flowName(), g.group());
-        status.setText("Deleted the group “" + g.group() + "”" + (its.isEmpty() ? "." : " (" + its.size() + (its.size() == 1 ? " value" : " values")
+        store.deleteGroupTree(g.flowName(), g.group());
+        status.setText("Deleted the group “" + FlowDebugStore.leafOf(g.group()) + "”" + (its.isEmpty() ? "." : " (" + its.size() + (its.size() == 1 ? " value" : " values")
                 + " to the Recycle Bin)."));
     }
 
@@ -3593,11 +3741,12 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
             Object o = ((DefaultMutableTreeNode) value).getUserObject();
             if (o instanceof Group g && g.isGroup()) {
                 setIcon(AllIcons.Nodes.Folder);
-                append(g.text(), SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES);
+                append(g.text(), g.active() ? new SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, ACTIVE) : SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES);
                 int n = 0;
                 java.util.Enumeration<?> all = ((DefaultMutableTreeNode) value).depthFirstEnumeration();
                 while (all.hasMoreElements()) if (((DefaultMutableTreeNode) all.nextElement()).getUserObject() instanceof FlowSnapshot) n++;
                 append("   " + (n == 0 ? "empty · drag values here" : n + (n == 1 ? " value" : " values")), SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES);
+                if (g.active()) append("   ● active group: new values go here", new SimpleTextAttributes(SimpleTextAttributes.STYLE_SMALLER, EDITED));
                 return;
             }
             if (o instanceof Group g) {
@@ -3609,7 +3758,11 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
                 if (on && !g.flow()) append("   ● current pass", new SimpleTextAttributes(SimpleTextAttributes.STYLE_SMALLER, ACTIVE));
                 if (g.flow()) {
                     if (((DefaultMutableTreeNode) value).getChildCount() == 0) append("   no values yet", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES);
-                    if (g.active() && !showingBin) append("   ● new values go here", new SimpleTextAttributes(SimpleTextAttributes.STYLE_SMALLER, EDITED));
+                    if (g.active() && !showingBin) {
+                        String into = store.getTarget(g.flowName());
+                        append(into.isEmpty() ? "   ● new values go here" : "   ● active group: “" + FlowDebugStore.leafOf(into) + "”",
+                                new SimpleTextAttributes(SimpleTextAttributes.STYLE_SMALLER, EDITED));
+                    }
                 } else if (g.lineKey() != null) {
                     String name = store.getLineName(g.lineKey());
                     if (!name.isEmpty()) append("  —  " + name, new SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, EDITED));

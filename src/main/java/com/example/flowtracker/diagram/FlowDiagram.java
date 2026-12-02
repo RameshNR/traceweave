@@ -81,6 +81,8 @@ public final class FlowDiagram {
         /** A note under the class name ("" = none), and its format. */
         String note = "";
         @Nullable Format noteFormat;
+        /** The flow's group most of its lines are in ("Group/Sub"; "" = none): the diagram frames each group's classes. */
+        String group = "";
 
         Box(String id, String fileUrl, String fileName, String projectName, String origClass, String name, boolean picked) {
             this.id = id;
@@ -138,6 +140,7 @@ public final class FlowDiagram {
             b.header.addAll(header);
             for (Method m : methods) b.methods.add(m.copy());
             b.copyLook(this);
+            b.group = group;
             return b;
         }
     }
@@ -268,6 +271,16 @@ public final class FlowDiagram {
             if (from == null || to == null || from == to) continue;
             d.links.add(new Link(from.id, to.id, manual.containsKey(link), manual.get(link)));
         }
+        // each class in the group most of its lines are in (the Flow tab's groups)
+        Map<String, Map<String, Integer>> groupsOf = new HashMap<>();
+        for (FlowEntry e : entries) {
+            groupsOf.computeIfAbsent(classKey(e), k -> new LinkedHashMap<>()).merge(e.group == null ? "" : e.group, 1, Integer::sum);
+        }
+        byClass.forEach((k, b) -> {
+            Map<String, Integer> counts = groupsOf.get(k);
+            if (counts == null) return;
+            b.group = counts.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse("");
+        });
         return d;
     }
 
@@ -371,6 +384,10 @@ public final class FlowDiagram {
             }
         }
         d.nextId = Math.max(d.nextId, pool.last());
+        // the flow's groups now (a line moved into another group moves its class's frame)
+        for (Box b : d.boxes) {
+            for (Box fb : fresh.boxes) if (b.fileUrl.equals(fb.fileUrl) && b.origClass.equals(fb.origClass)) b.group = fb.group;
+        }
 
         // Calls: those found in the code, and the ones connected by hand on the new lines.
         Map<String, String> idByKey = new HashMap<>();

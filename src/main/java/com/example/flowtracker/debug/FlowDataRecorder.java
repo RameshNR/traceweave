@@ -180,9 +180,10 @@ public final class FlowDataRecorder implements Disposable {
                 // Already saved here with the same data (e.g. by hand before Capture Data was on): no copy.
                 List<FlowSnapshot> before = store.sameVariable(s);
                 if (!before.isEmpty() && signature(before.get(0).value).equals(signature(v))) continue;
+                com.example.flowtracker.model.FlowPointStore.get(project).route(s); // a Debugger Point's flow and group
                 saved.add(s);
             }
-            if (!saved.isEmpty()) store.addAll(saved);
+            if (!saved.isEmpty()) store.addNew(saved);
             if (!everyLine || atBreakpoint || !isCapturing() || session.isStopped() || !session.isSuspended()) return;
             if (++steps > MAX_STEPS) {
                 tell("Capture Data stopped stepping after " + MAX_STEPS + " lines of this run (the values so far are saved). "

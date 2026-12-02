@@ -477,26 +477,21 @@ class FlowDebugDataTest {
     }
 
     @Test
-    void flowNamesInDebugDataAndTheFlowTabAreNotRenamedTogether() {
+    void aFlowHasOneNameInEveryWindow() {
         FlowStore flows = new FlowStore();
         FlowDebugStore store = new FlowDebugStore();
         flows.addRenameListener(store::flowRenamedInFlowTab); // as the Debug Data panel does
         String first = flows.getActiveFlowName();
         FlowSnapshot s = snapshot(first, "12.50");
         store.add(s);
+        store.addGroup(first, "Group 1");
+        store.setTarget(first, "Group 1");
 
-        flows.renameFlowAt(0, "Booking bug"); // in the Flow tab
+        flows.renameFlowAt(0, "Booking bug"); // in any window: renamed in all of them
         assertEquals("Booking bug", s.flowName, "the values stay with the flow");
-        assertEquals(first, store.title("Booking bug"), "Debug Data keeps showing its own name");
-
-        store.setTitle("Booking bug", "Payment values"); // in Debug Data
-        assertEquals("Payment values", store.title("Booking bug"));
-        assertEquals(List.of("Booking bug"), flows.getFlowNames(), "the Flow tab keeps its name");
-
-        flows.renameFlowAt(0, "Booking bug 2");
-        assertEquals("Payment values", store.title("Booking bug 2"));
-        store.setTitle("Booking bug 2", "Booking bug 2"); // the same name again: nothing of its own
-        assertEquals("Booking bug 2", store.title("Booking bug 2"));
+        assertEquals("Booking bug", store.title("Booking bug"), "Debug Data shows the flow's name");
+        assertEquals(List.of("Group 1"), store.groups("Booking bug"), "its groups go with it");
+        assertEquals("Group 1", store.getTarget("Booking bug"), "and its active group");
     }
 
     @Test

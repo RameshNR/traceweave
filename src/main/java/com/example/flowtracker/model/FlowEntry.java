@@ -20,6 +20,8 @@ public class FlowEntry {
      * reaches another project). Each is a method key: {@link FlowSync#methodKey}.
      */
     public java.util.List<String> calls = new java.util.ArrayList<>();
+    /** The group it is in within its flow ("Group 1/Sub" for a sub-group; "" = none). */
+    public String group = "";
 
     public FlowEntry() {}
 
@@ -39,6 +41,7 @@ public class FlowEntry {
         c.projectName = projectName;
         c.tag = tag;
         c.calls = new java.util.ArrayList<>(calls);
+        c.group = group;
         return c;
     }
 }

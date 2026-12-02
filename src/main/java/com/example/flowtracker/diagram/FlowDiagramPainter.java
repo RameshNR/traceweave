@@ -956,10 +956,124 @@ public final class FlowDiagramPainter {
 
     void paint(Graphics2D g, FlowDiagram d, Palette p, Selection sel) {
         hints(g);
+        paintGroups(g, d);
         for (FlowDiagram.Link l : d.links) paintLink(g, d, l, p, l.equals(sel.link()));
         for (FlowDiagram.Box b : d.boxes) paintBox(g, b, p, sel);
         Map<FlowDiagram.Link, Rectangle2D> notes = callNoteLayout(d);
         for (FlowDiagram.Link l : d.links) paintCallNote(g, d, l, notes.get(l), p, l.equals(sel.link())); // on top of everything
+    }
+
+    // ---------- the flow's groups: a frame around each group's classes ----------
+
+    private static final Color GROUP_FILL = new com.intellij.ui.JBColor(new Color(0x35, 0x74, 0xF0, 18), new Color(0x54, 0x8A, 0xF7, 22));
+    private static final Color GROUP_LINE = new com.intellij.ui.JBColor(new Color(0x35, 0x74, 0xF0, 120), new Color(0x7A, 0xA7, 0xFF, 120));
+    private static final Color GROUP_TEXT = new com.intellij.ui.JBColor(new Color(0x2B, 0x5C, 0xC7), new Color(0x8F, 0xB6, 0xFF));
+
+    /** Each group's frame (a sub-group's inside its group's): around its classes, with room for its name at the top. */
+    Map<String, Rectangle2D> groupFrames(FlowDiagram d) {
+        Map<String, Rectangle2D> out = new LinkedHashMap<>();
+        for (FlowDiagram.Box b : d.boxes) {
+            if (b.group == null || b.group.isEmpty()) continue;
+            String[] parts = b.group.split("/");
+            String path = "";
+            for (int i = 0; i < parts.length; i++) {
+                path = path.isEmpty() ? parts[i] : path + "/" + parts[i];
+                int outer = parts.length - (i + 1); // how many groups are inside this one, around this class
+                double pad = 14 + 16 * outer, title = 18 * (outer + 1);
+                Rectangle2D r = bounds(b);
+                Rectangle2D framed = new Rectangle2D.Double(r.getX() - pad, r.getY() - pad - title,
+                        r.getWidth() + 2 * pad, r.getHeight() + 2 * pad + title);
+                Rectangle2D was = out.get(path);
+                out.put(path, was == null ? framed : was.createUnion(framed));
+            }
+        }
+        return out;
+    }
+
+    private static final String FRAMES_KEY = "TraceWeave.diagram.groupFrames";
+
+    /** Group frames shown (on by default; Groups ▾ → Show Group Frames). */
+    static boolean showGroupFrames() {
+        if (com.intellij.openapi.application.ApplicationManager.getApplication() == null) return true; // outside the IDE (tests)
+        return com.intellij.ide.util.PropertiesComponent.getInstance().getBoolean(FRAMES_KEY, true);
+    }
+
+    static void setShowGroupFrames(boolean on) {
+        if (com.intellij.openapi.application.ApplicationManager.getApplication() == null) return;
+        com.intellij.ide.util.PropertiesComponent.getInstance().setValue(FRAMES_KEY, on, true);
+    }
+
+    /**
+     * Arrange by Group: the classes in call order (Auto Layout), then each group's classes together in a block of
+     * their own, the blocks one under the other (a group's sub-groups right after it, the classes of no group last),
+     * far enough apart that no frame covers another group's classes or name.
+     */
+    void arrangeByGroup(FlowDiagram d) {
+        autoLayout(d);
+        Map<String, List<FlowDiagram.Box>> byGroup = new java.util.TreeMap<>((a, b) -> a.isEmpty() ? (b.isEmpty() ? 0 : 1)
+                : b.isEmpty() ? -1 : a.compareTo(b));
+        int deepest = 0;
+        for (FlowDiagram.Box b : d.boxes) {
+            String g = b.group == null ? "" : b.group;
+            byGroup.computeIfAbsent(g, k -> new ArrayList<>()).add(b);
+            if (!g.isEmpty()) deepest = Math.max(deepest, g.split("/").length);
+        }
+        if (byGroup.size() < 2 && byGroup.containsKey("")) return; // no groups: Auto Layout as it is
+        double room = 2 * (14 + 16 * deepest) + 18 * (deepest + 1) + 40; // between two blocks
+        double y = MARGIN + 18 * (deepest + 1) + 14 + 16 * deepest, left = MARGIN + 14 + 16 * deepest;
+        for (List<FlowDiagram.Box> boxes : byGroup.values()) {
+            double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxY = 0;
+            for (FlowDiagram.Box b : boxes) {
+                Rectangle2D r = bounds(b);
+                minX = Math.min(minX, r.getX());
+                minY = Math.min(minY, r.getY());
+                maxY = Math.max(maxY, r.getMaxY());
+            }
+            for (FlowDiagram.Box b : boxes) {
+                b.x = b.x - minX + left;
+                b.y = b.y - minY + y;
+            }
+            y += maxY - minY + room;
+        }
+    }
+
+    private void paintGroups(Graphics2D g, FlowDiagram d) {
+        if (!showGroupFrames()) return;
+        Map<String, Rectangle2D> frames = groupFrames(d);
+        if (frames.isEmpty()) return;
+        List<String> order = new ArrayList<>(frames.keySet());
+        order.sort(java.util.Comparator.comparingInt(x -> x.split("/").length)); // outer ones first, inner ones on top
+        java.awt.Stroke was = g.getStroke();
+        java.awt.Font font = g.getFont();
+        List<Rectangle2D> names = new ArrayList<>();
+        for (String path : order) {
+            Rectangle2D r = frames.get(path);
+            java.awt.geom.RoundRectangle2D shape = new java.awt.geom.RoundRectangle2D.Double(r.getX(), r.getY(), r.getWidth(), r.getHeight(), 16, 16);
+            g.setColor(GROUP_FILL);
+            g.fill(shape);
+            g.setColor(GROUP_LINE);
+            g.setStroke(new java.awt.BasicStroke(1.2f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND, 1f, new float[]{6f, 4f}, 0f));
+            g.draw(shape);
+            g.setColor(GROUP_TEXT);
+            g.setFont(font.deriveFont(java.awt.Font.BOLD));
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            java.awt.FontMetrics fm = g.getFontMetrics();
+            Rectangle2D at = new Rectangle2D.Double(r.getX() + 10, r.getY() + 3, fm.stringWidth(name) + 6, fm.getHeight());
+            boolean moved = true;
+            while (moved) { // next to the names already there
+                moved = false;
+                for (Rectangle2D n : names) {
+                    if (n.intersects(at)) {
+                        at.setRect(n.getMaxX() + 14, at.getY(), at.getWidth(), at.getHeight());
+                        moved = true;
+                    }
+                }
+            }
+            names.add(at);
+            g.drawString(name, (float) at.getX(), (float) (at.getY() + fm.getAscent()));
+        }
+        g.setStroke(was);
+        g.setFont(font);
     }
 
     // ---------- notes on calls ----------
@@ -1513,7 +1627,29 @@ public final class FlowDiagramPainter {
             Rectangle2D r = linkPath(d, l).getBounds2D();
             all = all == null ? r : all.createUnion(r);
         }
+        if (showGroupFrames()) for (Rectangle2D r : groupFrames(d).values()) all = all == null ? r : all.createUnion(r);
         return all == null ? new Rectangle2D.Double(0, 0, 0, 0) : all;
+    }
+
+    /**
+     * The classes moved down / right just enough that every group frame (with its name) is inside the canvas; true
+     * when they moved.
+     */
+    boolean makeRoomForFrames(FlowDiagram d) {
+        if (!showGroupFrames()) return false;
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
+        for (Rectangle2D r : groupFrames(d).values()) {
+            minX = Math.min(minX, r.getX());
+            minY = Math.min(minY, r.getY());
+        }
+        if (minX == Double.MAX_VALUE) return false;
+        double dx = minX < 8 ? 8 - minX : 0, dy = minY < 8 ? 8 - minY : 0;
+        if (dx == 0 && dy == 0) return false;
+        for (FlowDiagram.Box b : d.boxes) {
+            b.x += dx;
+            b.y += dy;
+        }
+        return true;
     }
 
     /** The class diagram as an image (2x for sharp text), with a title above it. */

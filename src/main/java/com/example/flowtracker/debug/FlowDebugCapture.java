@@ -97,6 +97,7 @@ public final class FlowDebugCapture {
             if (project.isDisposed()) return;
             s.value = v;
             FlowDebugStore store = FlowDebugStore.get(project);
+            com.example.flowtracker.model.FlowPointStore.get(project).route(s); // a Debugger Point's flow and group
             store.add(s);
             saved(project, store.sameVariable(s), s);
         });

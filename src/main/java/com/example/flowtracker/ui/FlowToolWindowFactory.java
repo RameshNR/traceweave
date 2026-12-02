@@ -121,6 +121,8 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
     /** Tree node payloads. Level 1 = FileNode, level 2 = MethodNode, level 3 = FlowEntry (flat view: level 1). */
     private record FileNode(String url, String name, String project) {}
     private record MethodNode(String fileUrl, String label) {}
+    /** A group of the flow's lines ("Group 1/Sub" is a sub-group of "Group 1"): above its files (or its lines in Flat View). */
+    private record GroupNode(String path) {}
 
     @Override
     public void createToolWindowContent(@NotNull Project project, @NotNull ToolWindow toolWindow) {
@@ -131,6 +133,10 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
 
         // Y position of the drop indicator while a row is being dragged (-1 = none).
         int[] dropLineY = {-1};
+        // the group a drag would move into (its rows outlined), or the root to move out of a group
+        DefaultMutableTreeNode[] dropGroup = {null};
+        String[] dropLabel = {null};
+        Point[] dropAt = {null};
         // Row under the mouse (-1 = none) and which arrow of it is under the mouse (-1 up, +1 down, 0 none).
         int[] hoverRow = {-1};
         int[] hoverAction = {-1}; // RowAction ordinal under the mouse, -1 = none
@@ -160,7 +166,30 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
                 super.paintComponent(g);
                 Graphics2D top = (Graphics2D) g.create();
                 try {
-                    if (dropLineY[0] >= 0) {
+                    if (dropLabel[0] != null) {
+                        top.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        if (dropGroup[0] != null) {
+                            Rectangle span = spanOf(this, dropGroup[0]);
+                            if (span != null) {
+                                int arc = JBUI.scale(10);
+                                top.setColor(new java.awt.Color(FlowTheme.DROP_LINE.getRed(), FlowTheme.DROP_LINE.getGreen(), FlowTheme.DROP_LINE.getBlue(), 28));
+                                top.fillRoundRect(JBUI.scale(4), span.y, getWidth() - JBUI.scale(8), span.height, arc, arc);
+                                top.setColor(FlowTheme.DROP_LINE);
+                                top.setStroke(new BasicStroke(JBUIScale.scale(2f)));
+                                top.drawRoundRect(JBUI.scale(4), span.y, getWidth() - JBUI.scale(8), span.height, arc, arc);
+                            }
+                        }
+                        if (dropAt[0] != null) { // what the drop does, next to the mouse
+                            top.setFont(JBUI.Fonts.label().asBold());
+                            FontMetrics fm = top.getFontMetrics();
+                            int w = fm.stringWidth(dropLabel[0]) + JBUI.scale(16), h = fm.getHeight() + JBUI.scale(6);
+                            int x = Math.min(dropAt[0].x + JBUI.scale(14), getWidth() - w - JBUI.scale(4)), y = dropAt[0].y + JBUI.scale(10);
+                            top.setColor(FlowTheme.DROP_LINE);
+                            top.fillRoundRect(x, y, w, h, h, h);
+                            top.setColor(java.awt.Color.WHITE);
+                            top.drawString(dropLabel[0], x + JBUI.scale(8), y + JBUI.scale(3) + fm.getAscent());
+                        }
+                    } else if (dropLineY[0] >= 0) {
                         top.setColor(FlowTheme.DROP_LINE);
                         top.fillRect(JBUI.scale(4), dropLineY[0] - 1, getWidth() - JBUI.scale(8), 2);
                     } else {
@@ -216,6 +245,11 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
         FlowButton groupedView = new FlowButton("Grouped View", FlowTheme.ICON_GROUPED, FlowButton.Style.SEGMENT);
         groupedView.setToolTipText("Group lines by file and method");
         groupedView.addActionListener(e -> store.setFlatView(false));
+
+        // Groups of lines: new group, move the picked lines, and the group new lines (and recorded ones) go to
+        FlowButton groupsButton = new FlowButton("Groups", AllIcons.Nodes.Folder, FlowButton.Style.OUTLINE);
+        groupsButton.setToolTipText("Groups of lines (and groups inside groups): make one, move the picked lines into one, "
+                + "and pick the group new lines go to");
 
         FlowButton flatView = new FlowButton("Flat View", FlowTheme.ICON_LIST, FlowButton.Style.SEGMENT);
         flatView.setToolTipText("One flat sequence in click order, with step numbers");
@@ -447,21 +481,34 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
             FlowProjects.backfill(project, store.getEntries()); // edits the stored entries in place
             renderer.showProjectInFlat = FlowFormat.spansProjects(store.getEntries());
             recheck.run();
-            tree.setShowsRootHandles(!flat);
+            tree.setShowsRootHandles(!flat || !store.groups().isEmpty());
             hoverRow[0] = -1;
             hoverAction[0] = -1;
             List<FlowEntry> shown = visible(store, filter[0]);
 
             root.removeAllChildren();
-            if (flat) {
-                // One simple list in stored order: every line can move freely.
-                for (FlowEntry e : shown) {
-                    DefaultMutableTreeNode lineNode = new DefaultMutableTreeNode(e);
-                    if (matches(want, lineNode)) wantNode = lineNode;
-                    root.add(lineNode);
+            renderer.target = store.getTarget();
+            groupsButton.setText(store.getTarget().isEmpty() ? "Groups"
+                    : "Active: " + com.example.flowtracker.model.FlowDebugStore.leafOf(store.getTarget()));
+            groupsButton.revalidate();
+            // the flow's groups (and sub-groups), each holding its lines; the lines outside any group after them
+            Map<String, DefaultMutableTreeNode> groupRows = new java.util.HashMap<>();
+            for (String g : store.groups()) groupRow(root, g, groupRows);
+            Map<String, List<FlowEntry>> byGroup = new java.util.LinkedHashMap<>();
+            for (FlowEntry e : shown) byGroup.computeIfAbsent(e.group == null || !groupRows.containsKey(e.group) ? "" : e.group,
+                    k -> new ArrayList<>()).add(e);
+            for (Map.Entry<String, List<FlowEntry>> part : byGroup.entrySet()) {
+                DefaultMutableTreeNode under = part.getKey().isEmpty() ? root : groupRows.get(part.getKey());
+                if (flat) {
+                    // One simple list in stored order: every line can move freely.
+                    for (FlowEntry e : part.getValue()) {
+                        DefaultMutableTreeNode lineNode = new DefaultMutableTreeNode(e);
+                        if (matches(want, lineNode)) wantNode = lineNode;
+                        under.add(lineNode);
+                    }
+                    continue;
                 }
-            } else {
-                for (FlowFormat.FileGroup f : FlowFormat.group(shown)) {
+                for (FlowFormat.FileGroup f : FlowFormat.group(part.getValue())) {
                     DefaultMutableTreeNode fileNode =
                             new DefaultMutableTreeNode(new FileNode(f.fileUrl(), f.fileName(), f.projectName()));
                     if (matches(want, fileNode)) wantNode = fileNode;
@@ -476,7 +523,7 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
                         }
                         fileNode.add(methodNode);
                     }
-                    root.add(fileNode);
+                    under.add(fileNode);
                 }
             }
             model.reload();
@@ -617,9 +664,27 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
                     tree.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
                 }
                 tree.scrollRectToVisible(new Rectangle(p.x, p.y - 12, 1, 24));
-                DropTarget target = computeDrop(tree, node, p.y);
-                dropInsertAt[0] = target.insertAt;
-                dropLineY[0] = target.lineY;
+                // over another group (any of its rows), or out of the group it is in: it moves there
+                DefaultMutableTreeNode over = nodeAtY(tree, p);
+                String into = over == null ? null : groupOfRow(over);
+                String from = node.getUserObject() instanceof GroupNode g ? com.example.flowtracker.model.FlowDebugStore.parentOf(g.path())
+                        : groupOfEntries(entriesOf(node, store));
+                boolean intoItself = node.getUserObject() instanceof GroupNode g && into != null
+                        && com.example.flowtracker.model.FlowDebugStore.within(into, g.path());
+                if (into != null && !into.equals(from) && !intoItself) {
+                    dropGroup[0] = into.isEmpty() ? null : groupRowOf(over);
+                    dropLabel[0] = into.isEmpty() ? "Out of the group" : "Into \u201c" + com.example.flowtracker.model.FlowDebugStore.leafOf(into) + "\u201d";
+                    dropAt[0] = p;
+                    dropInsertAt[0] = -1;
+                    dropLineY[0] = -1;
+                } else {
+                    dropGroup[0] = null;
+                    dropLabel[0] = null;
+                    dropAt[0] = null;
+                    DropTarget target = computeDrop(tree, node, p.y);
+                    dropInsertAt[0] = target.insertAt;
+                    dropLineY[0] = target.lineY;
+                }
                 tree.repaint();
             }
 
@@ -629,14 +694,26 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
                 boolean wasDragging = dragging[0];
                 int insertAt = dropInsertAt[0];
 
+                String movingInto = dropLabel[0] == null ? null
+                        : dropGroup[0] == null ? "" : ((GroupNode) dropGroup[0].getUserObject()).path();
                 pressed[0] = null;
                 dragging[0] = false;
                 dropInsertAt[0] = -1;
                 dropLineY[0] = -1;
+                dropGroup[0] = null;
+                dropLabel[0] = null;
+                dropAt[0] = null;
                 tree.setCursor(Cursor.getDefaultCursor());
                 tree.repaint();
 
-                if (!wasDragging || node == null || insertAt < 0) return;
+                if (!wasDragging || node == null) return;
+                if (movingInto != null) { // into a group (or out of its group)
+                    if (node.getUserObject() instanceof GroupNode g) store.moveGroupInto(g.path(), movingInto);
+                    else store.setGroup(entriesOf(node, store), movingInto);
+                    return;
+                }
+                if (node.getUserObject() instanceof GroupNode) return; // a group moves with Move Up / Down or onto a group
+                if (insertAt < 0) return;
                 DefaultMutableTreeNode parent = (DefaultMutableTreeNode) node.getParent();
                 if (parent == null) return;
                 int from = parent.getIndex(node);
@@ -719,7 +796,31 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
 
         // View switch | where new lines go | actions. Squeezes to icons and wraps when narrow.
         FlowToolbar toolbar = new FlowToolbar();
+        groupsButton.addActionListener(e -> {
+            FlowPopupMenu m = new FlowPopupMenu().header("GROUPS");
+            List<FlowEntry> picked = selectedEntries(tree, store);
+            TreePath one = tree.getSelectionPath();
+            GroupNode inGroup = one != null && ((DefaultMutableTreeNode) one.getLastPathComponent()).getUserObject() instanceof GroupNode gn ? gn : null;
+            m.item(AllIcons.Nodes.Folder, "New Group\u2026", picked.isEmpty() ? null : "the picked lines go in", null,
+                    () -> newFlowGroup(project, store, "", picked));
+            if (inGroup != null) {
+                m.item(AllIcons.Nodes.Folder, "New Sub-Group\u2026", "in " + com.example.flowtracker.model.FlowDebugStore.leafOf(inGroup.path()),
+                        null, () -> newFlowGroup(project, store, inGroup.path(), List.of()));
+            }
+            m.item(AllIcons.Actions.Forward, "Move Picked Lines to Group\u2026", null, null, !picked.isEmpty(),
+                    () -> moveToFlowGroup(project, store, picked));
+            m.separator().header("ACTIVE GROUP (NEW LINES GO THERE)");
+            String target = store.getTarget();
+            m.item(target.isEmpty() ? AllIcons.Actions.Checked : null, "None (the flow itself)", null, null, () -> store.setTarget(""));
+            for (String g : store.groups()) {
+                int depth = g.split("/").length - 1;
+                m.item(g.equals(target) ? AllIcons.Actions.Checked : AllIcons.Nodes.Folder,
+                        "    ".repeat(depth) + com.example.flowtracker.model.FlowDebugStore.leafOf(g), null, null, () -> store.setTarget(g));
+            }
+            m.showBelow(groupsButton);
+        });
         toolbar.addGroup(true, 2, groupedView, flatView);
+        toolbar.addGroup(false, 2, groupsButton);
         toolbar.addGroup(false, 2, addMode, syncButton, record);
         toolbar.addGroup(false, 0, undo, redo); // always icon-only
         toolbar.addGroup(false, 0, prevStep, nextStep); // always icon-only
@@ -775,6 +876,12 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
         Content huntContent = ContentFactory.getInstance().createContent(hunts, FlowHuntPanel.TAB, false);
         huntContent.setDisposer(hunts);
         toolWindow.getContentManager().addContent(huntContent);
+
+        // Debugger Points: the debugger's breakpoints in groups, on or off, and where their values go in Debug Data
+        FlowPointsPanel points = new FlowPointsPanel(project);
+        Content pointsContent = ContentFactory.getInstance().createContent(points, FlowPointsPanel.TAB, false);
+        pointsContent.setDisposer(points);
+        toolWindow.getContentManager().addContent(pointsContent);
     }
 
     // ================= tree look =================
@@ -971,11 +1078,16 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
     /** Moves a node up (-1) or down (+1) among its siblings. */
     private static void moveNode(FlowStore store, AtomicReference<Object> reselect,
                                  DefaultMutableTreeNode root, DefaultMutableTreeNode node, int delta) {
+        if (node.getUserObject() instanceof GroupNode g) {
+            store.moveGroup(g.path(), delta);
+            return;
+        }
         DefaultMutableTreeNode parent = (DefaultMutableTreeNode) node.getParent();
         if (parent == null) return;
         int from = parent.getIndex(node);
         int to = from + delta;
         if (to < 0 || to >= parent.getChildCount()) return; // already first / last
+        if (((DefaultMutableTreeNode) parent.getChildAt(to)).getUserObject() instanceof GroupNode) return; // groups stay first
         parent.remove(node);
         parent.insert(node, to);
         commit(store, reselect, root, node);
@@ -1030,6 +1142,42 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
             if (n.getUserObject() instanceof FlowEntry e) out.add(e);
         }
         return out;
+    }
+
+    /** The group a row is in (a group's own row: that group); "" outside the groups. */
+    private static String groupOfRow(DefaultMutableTreeNode n) {
+        DefaultMutableTreeNode g = groupRowOf(n);
+        return g == null ? "" : ((GroupNode) g.getUserObject()).path();
+    }
+
+    private static @Nullable DefaultMutableTreeNode groupRowOf(DefaultMutableTreeNode n) {
+        for (DefaultMutableTreeNode x = n; x != null; x = (DefaultMutableTreeNode) x.getParent()) {
+            if (x.getUserObject() instanceof GroupNode) return x;
+        }
+        return null;
+    }
+
+    /** The group dragged lines are in ("" = none; mixed: null, so any group is a move). */
+    private static @Nullable String groupOfEntries(List<FlowEntry> entries) {
+        String g = null;
+        for (FlowEntry e : entries) {
+            String x = e.group == null ? "" : e.group;
+            if (g == null) g = x;
+            else if (!g.equals(x)) return null;
+        }
+        return g == null ? "" : g;
+    }
+
+    /** A group's row (and the rows of the groups it is in, made first), at the top of what it is in. */
+    private static DefaultMutableTreeNode groupRow(DefaultMutableTreeNode root, String path, Map<String, DefaultMutableTreeNode> made) {
+        DefaultMutableTreeNode there = made.get(path);
+        if (there != null) return there;
+        String up = com.example.flowtracker.model.FlowDebugStore.parentOf(path);
+        DefaultMutableTreeNode parent = up.isEmpty() ? root : groupRow(root, up, made);
+        DefaultMutableTreeNode n = new DefaultMutableTreeNode(new GroupNode(path));
+        parent.add(n);
+        made.put(path, n);
+        return n;
     }
 
     // ================= drag & drop (own implementation) =================
@@ -1278,6 +1426,10 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
         boolean flat;
         /** Flat View names the project on each line only when lines come from more than one project. */
         boolean showProjectInFlat;
+        /** The group new lines go to (marked). */
+        String target = "";
+        /** The group new lines go to: its color. */
+        private static final java.awt.Color GROUP_TARGET = new com.intellij.ui.JBColor(0x2E8B3A, 0x6FC27B);
         /** Saved lines that no longer match the code (see FlowCheck), refreshed by the tool window. */
         final Map<FlowEntry, FlowCheck.Problem> problems = new IdentityHashMap<>();
         /** Lines ("file url#line") with values saved in Debug Data. */
@@ -1310,7 +1462,7 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
         }
 
         private int contentHeight() {
-            if (value instanceof FileNode) return JBUI.scale(FILE_H);
+            if (value instanceof FileNode || value instanceof GroupNode) return JBUI.scale(FILE_H);
             if (value instanceof MethodNode) return JBUI.scale(METHOD_H);
             return JBUI.scale(LINE_H);
         }
@@ -1323,6 +1475,10 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
         int contentWidth() {
             if (value instanceof FileNode f) {
                 return iconSpace() + getFontMetrics(fileFont).stringWidth(f.name()) + tagSpace(f.project());
+            }
+            if (value instanceof GroupNode g) {
+                return iconSpace() + getFontMetrics(fileFont).stringWidth(groupText(g)) + JBUI.scale(16)
+                        + getFontMetrics(tagFont).stringWidth(groupNote(g));
             }
             if (value instanceof MethodNode m) {
                 return iconSpace() + getFontMetrics(labelFont).stringWidth(m.label());
@@ -1344,6 +1500,14 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
                 return w;
             }
             return 0;
+        }
+
+        private static String groupText(GroupNode g) {
+            return com.example.flowtracker.model.FlowDebugStore.leafOf(g.path());
+        }
+
+        private String groupNote(GroupNode g) {
+            return g.path().equals(target) ? "● active group: new lines go here" : "group";
         }
 
         private static int iconSpace() {
@@ -1435,7 +1599,13 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
                 int y0 = padTop;
                 int h0 = contentHeight();
 
-                if (value instanceof FileNode f) {
+                if (value instanceof GroupNode gr) {
+                    paintIconAndText(g2, AllIcons.Nodes.Folder, groupText(gr), fileFont, gr.path().equals(target) ? GROUP_TARGET : FlowTheme.FG, y0, h0);
+                    g2.setFont(tagFont);
+                    g2.setColor(gr.path().equals(target) ? GROUP_TARGET : FlowTheme.FG_MUTED);
+                    g2.drawString(groupNote(gr), iconSpace() + getFontMetrics(fileFont).stringWidth(groupText(gr)) + JBUI.scale(12),
+                            baseline(g2.getFontMetrics(), y0, h0));
+                } else if (value instanceof FileNode f) {
                     paintIconAndText(g2, fileIcon(f.name()), f.name(), fileFont, FlowTheme.FG, y0, h0);
                     paintTag(g2, f.project(), iconSpace() + getFontMetrics(fileFont).stringWidth(f.name()), y0, h0);
                 } else if (value instanceof MethodNode m) {
@@ -1588,6 +1758,7 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
 
     /** What a file / method / line row is called in menu labels. */
     private static String kindOf(Object userObject) {
+        if (userObject instanceof GroupNode) return "Group";
         if (userObject instanceof FileNode) return "File";
         if (userObject instanceof MethodNode) return "Method";
         return "Line";
@@ -1663,6 +1834,37 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
                 store.notifyChanged();
             }));
         }
+        // groups of lines (and groups inside groups)
+        GroupNode inGroup = single != null && single.getUserObject() instanceof GroupNode gn ? gn : null;
+        DefaultActionGroup groups = DefaultActionGroup.createPopupGroup(() -> "Group");
+        groups.getTemplatePresentation().setIcon(AllIcons.Nodes.Folder);
+        groups.add(menuAction("New Group…", AllIcons.Nodes.Folder, true, () -> newFlowGroup(project, store, "", selectedEntries(tree, store))));
+        groups.add(menuAction("New Sub-Group…", AllIcons.Nodes.Folder, inGroup != null,
+                () -> newFlowGroup(project, store, inGroup.path(), List.of())));
+        groups.add(menuAction("Move to Group…", AllIcons.Actions.Forward, !picked.isEmpty(),
+                () -> moveToFlowGroup(project, store, selectedEntries(tree, store))));
+        groups.add(menuAction("Out of Its Group", null, picked.stream().anyMatch(x -> x.group != null && !x.group.isEmpty()),
+                () -> store.setGroup(selectedEntries(tree, store), "")));
+        groups.addSeparator();
+        groups.add(menuAction("Clear Active Group", null, !store.getTarget().isEmpty(), () -> store.setTarget("")));
+        groups.addSeparator();
+        groups.add(menuAction("Rename Group…", AllIcons.Actions.Edit, inGroup != null, () -> {
+            String leaf = com.example.flowtracker.model.FlowDebugStore.leafOf(inGroup.path());
+            String now = Messages.showInputDialog(project, "New name of the group “" + leaf + "”:", "Rename Group", null, leaf, null);
+            if (now == null || now.isBlank()) return;
+            String up = com.example.flowtracker.model.FlowDebugStore.parentOf(inGroup.path());
+            String clean = now.strip().replace("/", "-");
+            store.renameGroup(inGroup.path(), up.isEmpty() ? clean : up + "/" + clean);
+        }));
+        groups.add(menuAction("Ungroup (Lines Stay)", null, inGroup != null, () -> store.deleteGroup(inGroup.path())));
+        groups.add(menuAction("Delete Group and Its Lines", AllIcons.Actions.GC, inGroup != null, () -> store.deleteGroupTree(inGroup.path())));
+        group.add(groups);
+        if (inGroup != null) {
+            boolean active = inGroup.path().equals(store.getTarget());
+            group.add(menuAction(active ? "Active Group (New Lines Go Here)" : "Set as Active Group", FlowTheme.ICON_FLOWS, !active,
+                    () -> store.setTarget(inGroup.path())), com.intellij.openapi.actionSystem.Constraints.FIRST);
+        }
+
         group.addSeparator();
         group.add(menuAction("Delete " + what, AllIcons.Actions.GC, true,
                 () -> store.remove(selectedEntries(tree, store))));
@@ -1671,11 +1873,46 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
         menu.getComponent().show(tree, e.getX(), e.getY());
     }
 
+    /** New Group (or New Sub-Group in {@code parent}); lines picked go into it. */
+    private static void newFlowGroup(Project project, FlowStore store, String parent, List<FlowEntry> picked) {
+        String name = Messages.showInputDialog(project, "Name of the new group" + (parent.isEmpty() ? "" : " in “"
+                        + com.example.flowtracker.model.FlowDebugStore.leafOf(parent) + "”") + ":",
+                parent.isEmpty() ? "New Group" : "New Sub-Group", null, uniqueFlowGroup(store, parent), null);
+        if (name == null || name.isBlank()) return;
+        String leaf = name.strip().replace("/", "-");
+        String path = parent.isEmpty() ? leaf : parent + "/" + leaf;
+        store.addGroup(path);
+        if (!picked.isEmpty()) store.setGroup(picked, path);
+    }
+
+    private static String uniqueFlowGroup(FlowStore store, String parent) {
+        List<String> have = store.groups();
+        String base = parent.isEmpty() ? "" : parent + "/";
+        for (int i = 1; ; i++) if (!have.contains(base + "Group " + i)) return "Group " + i;
+    }
+
+    private static void moveToFlowGroup(Project project, FlowStore store, List<FlowEntry> picked) {
+        if (picked.isEmpty()) return;
+        List<String> names = new ArrayList<>(store.groups());
+        String none = "(no group)";
+        names.add(0, none);
+        String chosen = Messages.showEditableChooseDialog("Group for " + (picked.size() == 1 ? "the line" : picked.size() + " lines")
+                        + " (pick one, or type a new one; Group/Sub for a sub-group):", "Move to Group", null, names.toArray(new String[0]),
+                picked.get(0).group == null || picked.get(0).group.isEmpty() ? none : picked.get(0).group, null);
+        if (chosen == null) return;
+        store.setGroup(picked, chosen.equals(none) ? "" : chosen.strip());
+    }
+
     /**
      * The flow picker's menu: the flows (active one checked, drag to reorder), then New / Rename / Delete
      * and Export / Import.
      */
     private static void showFlowMenu(Project project, FlowStore store, JComponent anchor) {
+        showFlowMenu(project, store, anchor, List.of());
+    }
+
+    /** The flow menu (the same in Flow, Debug Data and Debugger Points), with a window's own items after it. */
+    static void showFlowMenu(Project project, FlowStore store, JComponent anchor, List<FlowMenuPopup.Item> extra) {
         List<String> names = store.getFlowNames();
         List<FlowMenuPopup.Item> items = new ArrayList<>();
         items.add(new FlowMenuPopup.Item("New Flow\u2026", AllIcons.General.Add, true, () -> {
@@ -1709,6 +1946,10 @@ public final class FlowToolWindowFactory implements ToolWindowFactory, DumbAware
         items.add(new FlowMenuPopup.Item(marked ? "Mark Calls as Expected Again" : "Mark Calls as Expected", AllIcons.Actions.Checked,
                 store.getEntries().size() > 1, () -> markExpected(project, store)));
         items.add(new FlowMenuPopup.Item("Check Calls Against the Code", AllIcons.Actions.Find, marked, () -> checkCalls(project, store)));
+        if (!extra.isEmpty()) {
+            items.add(null);
+            items.addAll(extra);
+        }
         FlowMenuPopup.show(store, anchor, items);
     }
 
