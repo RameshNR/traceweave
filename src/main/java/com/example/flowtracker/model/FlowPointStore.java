@@ -47,6 +47,17 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
         public String targetGroup = "";
         /** The flow it belongs to (active when its breakpoint was added; "" = every flow). */
         public String flow = "";
+        /**
+         * Its flow isn't active: its breakpoint was taken out of the editor (no circle in the gutter) and is made
+         * again, with the settings below, when its flow is active.
+         */
+        public boolean parked;
+        /** The breakpoint's settings while it is parked: its type, condition, log expression, suspend policy... */
+        public String typeId = "";
+        public String condition = "";
+        public String logExpression = "";
+        public String suspendPolicy = "";
+        public boolean logMessage, logStack;
 
         public Point() {}
 
@@ -75,18 +86,87 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
         public List<String> openRows = new ArrayList<>();
         /** The window shows every flow's points (on) or only the active flow's (off). */
         public boolean allFlows = true;
-        /** The group new points go into ("" = none). */
+        /** Before 1.6.0: one active group for every flow (now: {@link #activeGroups}). */
         public String activeGroup = "";
+        /** Each flow's active group: the group its new points go into. */
+        public java.util.Map<String, String> activeGroups = new java.util.LinkedHashMap<>();
+        /** The breakpoints the project had before TraceWeave were read once (into "Existing Breakpoints", off). */
+        public boolean existingRead = false;
+        /** The window puts each file's points under the file's name. */
+        public boolean byFile = true;
+        /** The flow a group was made in (its empty groups show under it). */
+        public java.util.Map<String, String> groupFlows = new java.util.LinkedHashMap<>();
     }
 
-    /** The group new points go into ("" = none, or it is gone). */
-    public String getActiveGroup() {
-        String g = state.activeGroup;
+    /** The group a flow's new points go into ("" = none, or it is gone). */
+    public String getActiveGroup(String flow) {
+        String g = state.activeGroups.get(flow == null ? "" : flow);
         return g == null || g.isEmpty() || !groups().contains(g) ? "" : g;
     }
 
-    public void setActiveGroup(String group) {
-        state.activeGroup = group == null ? "" : group;
+    public void setActiveGroup(String flow, String group) {
+        state.activeGroups.put(flow == null ? "" : flow, group == null ? "" : group);
+        if (group != null && !group.isEmpty()) state.groupFlows.putIfAbsent(group, flow == null ? "" : flow);
+        fire();
+    }
+
+    /** The group the project's breakpoints from before TraceWeave go into (a sub-group per breakpoint type). */
+    public static final String EXISTING = "Existing Breakpoints";
+
+    /** True until the breakpoints the project had before TraceWeave have been read once. */
+    public boolean firstRead() {
+        return !state.existingRead;
+    }
+
+    public void setFirstReadDone() {
+        state.existingRead = true;
+    }
+
+    /** The flow a group was made in ("" = none known: an older group, shown in every flow). */
+    public String flowOfGroup(String group) {
+        String f = state.groupFlows.get(group);
+        return f == null ? "" : f;
+    }
+
+    /** A group belongs to a flow (its empty groups show under it). */
+    public void setGroupFlow(String group, String flow) {
+        state.groupFlows.put(group, flow == null ? "" : flow);
+        fire();
+    }
+
+    /**
+     * The flow has an active group, so its new points always go into a group: the one it had, else a group of the
+     * flow (one made in it, or one its points are in), else a new one ("Group 1", "Group 2"…). Returns it.
+     */
+    public String ensureActiveGroup(String flow) {
+        String f = flow == null ? "" : flow;
+        String g = getActiveGroup(f);
+        if (!g.isEmpty()) return g;
+        for (String x : groups()) {
+            if (f.equals(state.groupFlows.get(x)) && FlowDebugStore.parentOf(x).isEmpty()) { g = x; break; }
+        }
+        if (g.isEmpty()) {
+            for (Point p : state.points) {
+                if (f.equals(p.flow) && !p.group.isEmpty()) { g = p.group; break; }
+            }
+        }
+        if (g.isEmpty()) {
+            List<String> have = groups();
+            for (int i = 1; ; i++) if (!have.contains("Group " + i)) { g = "Group " + i; break; }
+            state.groups.add(g);
+            state.groupFlows.put(g, f);
+        }
+        state.activeGroups.put(f, g);
+        fire();
+        return g;
+    }
+
+    public boolean isByFile() {
+        return state.byFile;
+    }
+
+    public void setByFile(boolean on) {
+        state.byFile = on;
         fire();
     }
 
@@ -105,6 +185,10 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
         for (Point p : state.points) {
             if (old.equals(p.flow)) { p.flow = now; changed = true; }
             if (old.equals(p.targetFlow)) { p.targetFlow = now; changed = true; }
+        }
+        if (state.activeGroups.containsKey(old)) { state.activeGroups.put(now, state.activeGroups.remove(old)); changed = true; }
+        for (java.util.Map.Entry<String, String> e : state.groupFlows.entrySet()) {
+            if (old.equals(e.getValue())) { e.setValue(now); changed = true; }
         }
         if (changed) fire();
     }
@@ -131,6 +215,19 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
     public @Nullable Point at(String fileUrl, int line) {
         for (Point p : state.points) if (p.fileUrl.equals(fileUrl) && p.line == line) return p;
         return null;
+    }
+
+    /** The point of that flow at a line (each flow has its own points: a line can be a point in several flows). */
+    public @Nullable Point at(String fileUrl, int line, String flow) {
+        String f = flow == null ? "" : flow;
+        for (Point p : state.points) if (p.fileUrl.equals(fileUrl) && p.line == line && p.flow.equals(f)) return p;
+        return null;
+    }
+
+    /** The point a breakpoint at a line is, with that flow active: the flow's own, else one of every flow. */
+    public @Nullable Point forLine(String fileUrl, int line, String activeFlow) {
+        Point p = at(fileUrl, line, activeFlow);
+        return p != null ? p : at(fileUrl, line, "");
     }
 
     /** Adds a point (a breakpoint found in the IDE, or one made here). */
@@ -244,8 +341,17 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
         for (String x : state.groups) g.add(FlowDebugStore.within(x, old) ? now + x.substring(old.length()) : x);
         if (!g.contains(now)) g.add(now);
         state.groups = new ArrayList<>(new LinkedHashSet<>(g));
+        renameKeys(old, now);
         for (Point p : state.points) if (FlowDebugStore.within(p.group, old)) p.group = now + p.group.substring(old.length());
         fire();
+    }
+
+    /** A group's new path in the flows it belongs to and is active in. */
+    private void renameKeys(String old, String now) {
+        java.util.Map<String, String> gf = new java.util.LinkedHashMap<>();
+        state.groupFlows.forEach((k, v) -> gf.put(FlowDebugStore.within(k, old) ? now + k.substring(old.length()) : k, v));
+        state.groupFlows = gf;
+        state.activeGroups.replaceAll((f, g) -> g != null && FlowDebugStore.within(g, old) ? now + g.substring(old.length()) : g);
     }
 
     /** Moves a group into another one ("" = to the top). */
@@ -265,6 +371,8 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
             g.add(FlowDebugStore.within(x, group) ? base + x.substring(group.length() + 1) : x);
         }
         state.groups = g;
+        state.groupFlows.remove(group);
+        state.activeGroups.replaceAll((f, a) -> group.equals(a) ? "" : a);
         for (Point p : state.points) {
             if (!FlowDebugStore.within(p.group, group)) continue;
             p.group = p.group.equals(group) ? up : base + p.group.substring(group.length() + 1);
@@ -292,7 +400,7 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
      * Values saved anywhere else are left as they are.
      */
     public boolean route(FlowSnapshot s) {
-        Point p = at(s.fileUrl, s.line);
+        Point p = forLine(s.fileUrl, s.line, s.flowName);
         if (p == null || p.targetFlow.isEmpty() && p.targetGroup.isEmpty()) return false;
         if (!p.targetFlow.isEmpty()) s.flowName = p.targetFlow;
         if (!p.targetGroup.isEmpty()) s.group = p.targetGroup;
@@ -363,5 +471,7 @@ public final class FlowPointStore implements PersistentStateComponent<FlowPointS
         state = s;
         if (state.points == null) state.points = new ArrayList<>();
         if (state.groups == null) state.groups = new ArrayList<>();
+        if (state.activeGroups == null) state.activeGroups = new java.util.LinkedHashMap<>();
+        if (state.groupFlows == null) state.groupFlows = new java.util.LinkedHashMap<>();
     }
 }

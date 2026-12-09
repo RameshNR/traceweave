@@ -8,6 +8,21 @@
     <!-- <description> comes from src/main/plugin-description.html (see build.gradle.kts). -->
 
     <change-notes><![CDATA[
+<h3>1.6.1</h3>
+<ul>
+  <li><b>Debugger Points per flow</b>: each flow has its own points and its own active group (made when it has none).
+      Switching flows takes the other flows' breakpoints out of the editor and brings the active flow's back, with
+      their conditions and log settings. The same line can be a point in several flows.</li>
+  <li>Breakpoints the project had before TraceWeave go into one <b>Existing Breakpoints</b> group (a sub-group per
+      type), turned off.</li>
+  <li><b>By File</b> (on by default) puts each file's points under the file's name; <b>Copy / Paste</b> (Ctrl+C / Ctrl+V)
+      points and groups into another group or flow.</li>
+  <li><b>All Flows</b> is one setting for Debug Data and Debugger Points; it and "Also in the current debug session"
+      are now icon toggle buttons, so the top row no longer overlaps.</li>
+  <li><b>Capture Data</b> reads large objects fully: no more empty map values or lists that show a size but no items.
+      Loops back to the same object aren't read again, and anything not read says why.</li>
+  <li><b>Compare</b> opens locked: unlock it to change and save the data. Its ⋮ menu stays on the screen.</li>
+</ul>
 <h3>1.6.0</h3>
 <ul>
   <li><b>Debugger Points</b> (new tab): the debugger's breakpoints in groups and sub-groups, named and ordered, each on

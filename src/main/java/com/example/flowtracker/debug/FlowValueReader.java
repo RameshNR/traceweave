@@ -34,10 +34,15 @@ public final class FlowValueReader {
     /** Children read per value (a big list keeps its first ones and says how many more there are). */
     static final int MAX_CHILDREN = 100;
     /** Values read in total, so a huge object graph doesn't fill the workspace file. */
-    static final int MAX_VALUES = 20000;
+    static final int MAX_VALUES = 50000;
     /** Longest value text kept. */
     static final int MAX_TEXT = 2000;
+    /** A read ends when the debugger has answered nothing for this long (it keeps going while answers arrive)... */
     static final long TIMEOUT_SECONDS = 20;
+    /** ...or after this long in all. */
+    static final long MAX_SECONDS = 180;
+    /** An object's id as the Java debugger shows it: {TicketPassengerItem@56412}. */
+    private static final java.util.regex.Pattern ID = java.util.regex.Pattern.compile("[\\w$.\\[\\]<>]+@(\\d+)");
     /**
      * How long nothing more must arrive before a read is complete. The debugger may first answer with a
      * placeholder ("Collecting data…", without children) and send the real value a moment later.
@@ -49,7 +54,7 @@ public final class FlowValueReader {
     /** Reads one value (e.g. the variable right-clicked in the Variables view). */
     public static void read(String name, XValue value, int depth, Consumer<FlowValue> done) {
         Job job = new Job(new FlowValue(name), done);
-        job.value(job.root, value, depth);
+        job.value(job.root, value, depth, java.util.Set.of());
         job.started();
     }
 
@@ -57,7 +62,7 @@ public final class FlowValueReader {
     public static void readFrame(XStackFrame frame, int depth, Consumer<FlowValue> done) {
         FlowValue root = new FlowValue("Variables (now)");
         Job job = new Job(root, done);
-        job.children(root, frame, depth);
+        job.children(root, frame, depth, java.util.Set.of());
         job.started();
     }
 
@@ -104,6 +109,7 @@ public final class FlowValueReader {
         private boolean finished;
         /** When the debugger last answered anything (System.nanoTime). */
         private long lastAnswer = System.nanoTime();
+        private final long start = System.nanoTime();
 
         synchronized void answered() {
             lastAnswer = System.nanoTime();
@@ -112,7 +118,21 @@ public final class FlowValueReader {
         Job(FlowValue root, Consumer<FlowValue> done) {
             this.root = root;
             this.done = done;
-            AppExecutorUtil.getAppScheduledExecutorService().schedule(this::finish, TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            watch();
+        }
+
+        /** Ends the read when the debugger has gone quiet for {@link #TIMEOUT_SECONDS}, or after {@link #MAX_SECONDS}. */
+        private void watch() {
+            AppExecutorUtil.getAppScheduledExecutorService().schedule(() -> {
+                boolean end;
+                synchronized (this) {
+                    if (finished) return;
+                    long now = System.nanoTime();
+                    end = now - lastAnswer >= TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS) || now - start >= TimeUnit.SECONDS.toNanos(MAX_SECONDS);
+                }
+                if (end) finish();
+                else watch();
+            }, 2, TimeUnit.SECONDS);
         }
 
         void started() {
@@ -124,22 +144,32 @@ public final class FlowValueReader {
         }
 
         /** Asks for a value's text, then its children. */
-        void value(FlowValue target, XValue xv, int depth) {
+        void value(FlowValue target, XValue xv, int depth, java.util.Set<String> above) {
             synchronized (this) {
                 if (finished) return;
                 pending++;
                 values++;
             }
-            xv.computePresentation(new PresentationNode(this, target, xv, depth), XValuePlace.TREE);
+            xv.computePresentation(new PresentationNode(this, target, xv, depth, above), XValuePlace.TREE);
         }
 
         /** Asks for the children of a value (or of a stack frame). */
-        void children(FlowValue target, XValueContainer container, int depth) {
+        void children(FlowValue target, XValueContainer container, int depth, java.util.Set<String> above) {
             synchronized (this) {
-                if (finished || depth <= 0 || values >= MAX_VALUES) return;
+                if (finished) return;
+                // what wasn't read says so (instead of looking empty)
+                if (depth <= 0) { notRead(target, "not read: more than " + DEPTH + " levels deep"); return; }
+                if (values >= MAX_VALUES) { notRead(target, "not read: the capture reached " + MAX_VALUES + " values"); return; }
                 pending++;
             }
-            container.computeChildren(node(new ChildrenNode(this, target, depth)));
+            container.computeChildren(node(new ChildrenNode(this, target, depth, above)));
+        }
+
+        /** A last child "…" saying why a value's children aren't there (left out of JSON and text). */
+        static void notRead(FlowValue target, String why) {
+            FlowValue m = new FlowValue("…");
+            m.value = why;
+            target.children.add(m);
         }
 
         synchronized boolean roomFor(FlowValue parent) {
@@ -186,13 +216,16 @@ public final class FlowValueReader {
         private final FlowValue target;
         private final XValue xv;
         private final int depth;
+        /** The ids of the objects it is inside (an object inside itself isn't read again: no endless loops). */
+        private final java.util.Set<String> above;
         private boolean presented, expanded;
 
-        PresentationNode(Job job, FlowValue target, XValue xv, int depth) {
+        PresentationNode(Job job, FlowValue target, XValue xv, int depth, java.util.Set<String> above) {
             this.job = job;
             this.target = target;
             this.xv = xv;
             this.depth = depth;
+            this.above = above;
         }
 
         @Override
@@ -212,6 +245,7 @@ public final class FlowValueReader {
          */
         private void present(@Nullable String type, String value, boolean hasChildren) {
             boolean first, expand;
+            java.util.Set<String> inside = above;
             synchronized (job) {
                 if (type != null && !type.isEmpty() || target.type.isEmpty()) target.type = type == null ? "" : type;
                 target.value = value.length() > MAX_TEXT ? value.substring(0, MAX_TEXT) + "…" : value;
@@ -220,9 +254,19 @@ public final class FlowValueReader {
                 // a String (its text, not the bytes inside it), a boxed number, a date…: the value as shown, no children
                 expand = hasChildren && !expanded && !isPlain(target.type);
                 if (expand) expanded = true;
+                if (expand) {
+                    String id = idOf(target.type + " " + target.value);
+                    if (id != null && above.contains(id)) { // a loop back to an object it is inside
+                        expand = false;
+                        Job.notRead(target, "the same object as above (@" + id + "): not read again");
+                    } else if (id != null) {
+                        inside = new java.util.HashSet<>(above);
+                        inside.add(id);
+                    }
+                }
             }
             job.answered();
-            if (expand) job.children(target, xv, depth - 1);
+            if (expand) job.children(target, xv, depth - 1, inside);
             if (first) job.settle();
         }
 
@@ -240,12 +284,14 @@ public final class FlowValueReader {
         private final Job job;
         private final FlowValue target;
         private final int depth;
+        private final java.util.Set<String> above;
         private boolean ended;
 
-        ChildrenNode(Job job, FlowValue target, int depth) {
+        ChildrenNode(Job job, FlowValue target, int depth, java.util.Set<String> above) {
             this.job = job;
             this.target = target;
             this.depth = depth;
+            this.above = above;
         }
 
         public void addChildren(@NotNull XValueChildrenList children, boolean last) {
@@ -259,7 +305,7 @@ public final class FlowValueReader {
                 synchronized (job) {
                     target.children.add(child);
                 }
-                job.value(child, children.getValue(i), depth);
+                job.value(child, children.getValue(i), depth, above);
             }
             if (last) end();
         }
@@ -361,12 +407,18 @@ public final class FlowValueReader {
                 });
     }
 
-    /** A value's text as the Variables view writes it (strings in quotes). */
+    /** The object id in a Java debugger's text ("{Order@1141}" → "1141"), or null. */
+    static @Nullable String idOf(String text) {
+        java.util.regex.Matcher m = ID.matcher(text);
+        return m.find() ? m.group(1) : null;
+    }
+
     /** True for a type read as its text only (a String's bytes, an Integer's value field… mean nothing to people). */
     static boolean isPlain(@Nullable String type) {
         return com.example.flowtracker.model.FlowValueShape.isPlainType(type);
     }
 
+    /** A value's text as the Variables view writes it (strings in quotes). */
     static String text(XValuePresentation p) {
         StringBuilder sb = new StringBuilder();
         p.renderValue(new XValuePresentation.XValueTextRenderer() {

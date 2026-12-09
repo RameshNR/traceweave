@@ -152,6 +152,33 @@ public final class FlowButton extends JComponent {
 
     boolean isSelected() { return selected; }
 
+    /**
+     * An icon-only on / off button (filled when on), instead of a check box with text: a click flips it and tells
+     * {@code changed}; its tooltip says what it does and whether it is on.
+     */
+    static FlowButton toggle(Icon icon, String what, boolean on, java.util.function.Consumer<Boolean> changed) {
+        FlowButton b = new FlowButton("", icon, Style.OUTLINE);
+        b.setSelected(on);
+        Runnable tip = () -> b.setToolTipText("<html>" + what + "<br><b>" + (b.isSelected() ? "On" : "Off") + "</b> · click to turn "
+                + (b.isSelected() ? "off" : "on") + "</html>");
+        tip.run();
+        b.addActionListener(e -> {
+            b.setSelected(!b.isSelected());
+            tip.run();
+            changed.accept(b.isSelected());
+        });
+        b.toggleTip = tip;
+        return b;
+    }
+
+    private @Nullable Runnable toggleTip;
+
+    /** A toggle turned on or off from elsewhere (its tooltip follows). */
+    void setOn(boolean on) {
+        setSelected(on);
+        if (toggleTip != null) toggleTip.run();
+    }
+
     public void setSelected(boolean selected) {
         if (this.selected == selected) return;
         this.selected = selected;

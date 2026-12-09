@@ -121,6 +121,11 @@ public final class FlowCompareDialog {
     /** Tree rows folded (by where they are) and the rows that have fields under them. */
     private final java.util.Set<String> collapsed = new java.util.HashSet<>(), parents = new java.util.HashSet<>();
     private final JBLabel editHint = new JBLabel();
+    /** Locked (as it opens): the data can only be looked at; unlocked, it can be changed and saved. */
+    private boolean locked = true;
+    private final FlowButton lock = FlowButton.toggle(com.intellij.icons.AllIcons.Diff.Lock,
+            "<b>Locked</b>: the data can't be changed here. Unlock to edit it (double-click in Tree, type in JSON or Text, then Save Edits)",
+            true, this::setLocked);
     /** Counts the differences again a moment after the JSON or Text was edited (not saved yet). */
     private final javax.swing.Timer recount = new javax.swing.Timer(400, e -> recountEdits());
     private final com.intellij.ui.components.ActionLink seeChanges =
@@ -418,7 +423,7 @@ public final class FlowCompareDialog {
         redo.setText("");
         reset.setText("");
         FlowToolbar edits = new FlowToolbar();
-        edits.addGroup(false, 0, undo, redo, reset);
+        edits.addGroup(false, 0, lock, undo, redo, reset);
         edits.addGroup(false, 1, saveEdits);
         c.weightx = 0;
         c.fill = java.awt.GridBagConstraints.NONE;
@@ -864,7 +869,13 @@ public final class FlowCompareDialog {
         String[] items = {"Expand All", "Collapse All", "Keyboard Shortcuts"};
         javax.swing.Icon[] icons = {AllIcons.Actions.Expandall, AllIcons.Actions.Collapseall, AllIcons.General.ContextHelp};
         Runnable[] run = {this::expandAll, this::collapseAll, () -> FlowShortcuts.show(anchor, "Compare", FlowShortcuts.COMPARE)};
-        dropdown(anchor, items, icons, -1, i -> run[i].run());
+        // the ⋮ button is at the window's right end: the menu ends at the button's right edge
+        FlowPopupMenu m = new FlowPopupMenu();
+        for (int i = 0; i < items.length; i++) {
+            int at = i;
+            m.item(icons[i], items[i], null, null, () -> run[at].run());
+        }
+        m.showBelowRight(anchor);
     }
 
     // ---------- Favorites and Settings (the rail) ----------
@@ -1122,7 +1133,7 @@ public final class FlowCompareDialog {
             com.intellij.openapi.fileTypes.FileType type = FileTypeManager.getInstance().getFileTypeByExtension(json ? "json" : "txt");
             DiffRequestPanel diff = DiffManager.getInstance().createRequestPanel(project, disposable, null);
             // sorted or filtered: only to look at (edits are made to the data as saved)
-            boolean readOnly = shaping() || onlyChanges.isSelected();
+            boolean readOnly = locked || shaping() || onlyChanges.isSelected();
             com.intellij.diff.contents.DocumentContent da = readOnly ? f.create(project, a, type) : f.createEditable(project, a, type);
             com.intellij.diff.contents.DocumentContent db = readOnly ? f.create(project, b, type) : f.createEditable(project, b, type);
             docs.put(view, new com.intellij.diff.contents.DocumentContent[]{da, db});
@@ -1166,6 +1177,10 @@ public final class FlowCompareDialog {
 
     /** Tree: a value changed by double-click (a field with fields inside is changed as JSON). */
     private void editCell(FlowValueDiff.Row row, boolean onLeft) {
+        if (locked) {
+            editHint.setText("Locked: unlock (the lock button at the top) to change the data.");
+            return;
+        }
         if (shaping()) {
             com.intellij.openapi.ui.Messages.showInfoMessage(cards, "The values are sorted or filtered: show them As Saved with no "
                     + "filter to change them.", "Compare");
@@ -1238,7 +1253,7 @@ public final class FlowCompareDialog {
 
     /** JSON / Text: what was changed on either side is read back (maps stay maps, unchanged values keep their ids). */
     private void saveTextEdits() {
-        if (view.equals("TREE") || shaping()) return;
+        if (locked || view.equals("TREE") || shaping()) return;
         com.intellij.diff.contents.DocumentContent[] d = docs.get(view);
         String[] was = shownTexts.get(view);
         if (d == null || was == null) return;
@@ -1269,6 +1284,7 @@ public final class FlowCompareDialog {
 
     /** A change made here: saved to the saved values (with History) and kept as a step for Undo / Redo. */
     private void change(FlowValue newLeft, FlowValue newRight, String label) {
+        if (locked) return;
         if (FlowValueText.toText(newLeft).equals(FlowValueText.toText(left))
                 && FlowValueText.toText(newRight).equals(FlowValueText.toText(right))) {
             return;
@@ -1303,7 +1319,7 @@ public final class FlowCompareDialog {
     }
 
     private void goTo(int step, String how) {
-        if (step < 0 || step >= steps.size() || step == position) return;
+        if (locked || step < 0 || step >= steps.size() || step == position) return;
         State s = steps.get(step);
         put(s.left().copy(), s.right().copy(), "Compare: " + how);
         position = step;
@@ -1814,9 +1830,18 @@ public final class FlowCompareDialog {
         showView(view);
     }
 
+    /** Locks or unlocks the data: the JSON and Text views are made again, editable or not. */
+    private void setLocked(boolean on) {
+        locked = on;
+        editHint.setText(on ? "Locked: the data can only be looked at." : "Unlocked: double-click a value in Tree, or edit the JSON or Text and Save Edits.");
+        refreshAll();
+    }
+
     private void updateEditButtons() {
-        undo.setEnabled(position > 0);
-        redo.setEnabled(position < steps.size() - 1);
+        undo.setEnabled(!locked && position > 0);
+        redo.setEnabled(!locked && position < steps.size() - 1);
+        reset.setEnabled(!locked);
+        saveEdits.setEnabled(!locked);
         history.setEnabled(steps.size() > 1 || leftSnap != null && !leftSnap.edits.isEmpty()
                 || rightSnap != null && !rightSnap.edits.isEmpty());
         seeChanges.setVisible(position > 0);

@@ -85,10 +85,25 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
 
     private final Project project;
     private final FlowDebugStore store;
-    private final Runnable storeListener = this::reload;
+    /** All Flows: one setting with Debugger Points (turned on in one, it is on in the other). */
+    private final FlowButton allFlows = FlowButton.toggle(AllIcons.Actions.ShowAsTree,
+            "<b>All Flows</b>: the values of every flow (off: only the active flow's). The same in Debugger Points",
+            false, this::allFlowsTurned);
+    private final Runnable storeListener = this::storeChanged;
+
+    private void storeChanged() {
+        if (allFlows.isSelected() != store.isAllFlows()) allFlows.setOn(store.isAllFlows());
+        reload();
+    }
 
     private final SearchTextField search = new SearchTextField(false);
-    private final JBCheckBox searchNow = new JBCheckBox("Also in the current debug session");
+    private final FlowButton searchNow = FlowButton.toggle(AllIcons.Actions.StartDebugger,
+            "<b>Also in the current debug session</b>: Find searches the paused session's variables too "
+                    + "(the current stack frame, a few levels deep, e.g. the session's attributes)",
+            false, on -> {
+                nowValues = null;
+                runSearch();
+            });
     private final Timer searchTimer = new Timer(350, e -> runSearch());
 
     /** The saved values by flow and line: its indent a little tighter (the flows start near the card's edge). */
@@ -254,30 +269,21 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
         search.addDocumentListener(new DocumentAdapter() {
             @Override protected void textChanged(@NotNull DocumentEvent e) { searchTimer.restart(); }
         });
-        searchNow.setToolTipText("Read the variables of the current stack frame (a few levels deep, e.g. the session's "
-                + "attributes) and search them too");
-        searchNow.addActionListener(e -> {
-            nowValues = null;
-            runSearch();
-        });
         JPanel searchRow = new JPanel(new BorderLayout(JBUI.scale(8), 0));
         // as in the Flow tab: the Flow button keeps its own height (not stretched to the search box's)
         JPanel flowBox = new JPanel(new java.awt.GridBagLayout());
         flowBox.setOpaque(false);
         flowBox.add(flowsButton);
         // every flow's values, or only the active flow's (as the Flow tab shows one flow)
-        com.intellij.ui.components.JBCheckBox allFlows = new com.intellij.ui.components.JBCheckBox("All Flows", store.isAllFlows());
-        allFlows.setOpaque(false);
-        allFlows.setToolTipText("On: the values of every flow. Off: only the active flow's (pick it with the Flow button)");
-        allFlows.addActionListener(e -> store.setAllFlows(allFlows.isSelected()));
+        allFlows.setOn(store.isAllFlows());
         flowBox.add(allFlows, new java.awt.GridBagConstraints(1, 0, 1, 1, 0, 0, java.awt.GridBagConstraints.WEST,
-                java.awt.GridBagConstraints.NONE, JBUI.insetsLeft(10), 0, 0));
+                java.awt.GridBagConstraints.NONE, JBUI.insetsLeft(6), 0, 0));
+        // [Flow ▾][All Flows]  [search…]  [also in the debug session]: small icon toggles, so nothing overlaps
+        JPanel searchEnd = new JPanel(new java.awt.GridBagLayout());
+        searchEnd.setOpaque(false);
+        searchEnd.add(searchNow);
         searchRow.add(flowBox, BorderLayout.WEST);
         searchRow.add(search, BorderLayout.CENTER);
-        // the search option and Layout (where the list and the value go) at the top right
-        JPanel searchEnd = new JPanel(new FlowLayout(FlowLayout.RIGHT, JBUI.scale(8), 0));
-        searchEnd.add(searchNow);
-
         searchRow.add(searchEnd, BorderLayout.EAST);
 
         // Two toolbars that wrap and shrink with the tool window like the Flow tab's: saved values, and the Recycle Bin.
@@ -3720,6 +3726,10 @@ public final class FlowDebugPanel extends JPanel implements Disposable {
 
     static String time(long millis) {
         return new SimpleDateFormat("dd MMM HH:mm:ss").format(new Date(millis));
+    }
+
+    private void allFlowsTurned(boolean on) {
+        FlowDebugStore.get(project).setAllFlows(on);
     }
 
     @Override

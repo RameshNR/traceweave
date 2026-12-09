@@ -63,9 +63,20 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
     private final FlowButton flowsButton = new FlowButton("Flow", FlowTheme.ICON_FLOWS, FlowButton.Style.OUTLINE);
     private final Runnable flowsChanged = () -> ApplicationManager.getApplication().invokeLater(this::flowSwitched);
     private final java.util.function.BiConsumer<String, String> renamed = this::flowRenamed;
+    /** The flow active when the window last looked (a switch turns its points on and the others' off). */
+    private String shownFlow;
+    /** All Flows: one setting for Debugger Points and Debug Data (turned on in one, it is on in the other). */
+    private final FlowDebugStore debug;
+    private final FlowButton allFlows = FlowButton.toggle(AllIcons.Actions.ShowAsTree,
+            "<b>All Flows</b>: the points of every flow (off: only the active flow's, and points of no flow). The same in Debug Data",
+            false, this::allFlowsTurned);
+    private final Runnable debugChanged = () -> ApplicationManager.getApplication().invokeLater(this::allFlowsChanged);
 
     /** A group's row: its path. */
     private record GroupRow(String path) {}
+
+    /** A file's row (By File on): the points of one file in a group or flow ("group" = that group's path). */
+    private record FileRow(String flow, String group, String fileName) {}
 
     /** A flow's row (All Flows on): its groups and points under it ("" = the points of every flow). */
     private record FlowRow(String flow) {}
@@ -75,6 +86,7 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         this.project = project;
         this.store = FlowPointStore.get(project);
         this.flows = FlowStore.get(project);
+        this.debug = FlowDebugStore.get(project);
         tree = new CheckboxTree(new Renderer(), new CheckedTreeNode(), new com.intellij.ui.CheckboxTreeBase.CheckPolicy(true, true, false, false)) {
             @Override
             protected void onNodeStateChanged(CheckedTreeNode node) {
@@ -109,6 +121,9 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         com.intellij.ui.PopupHandler.installPopupMenu(tree, menu(), "TraceWeave.DebuggerPoints");
         key(java.awt.event.KeyEvent.VK_DELETE, 0, this::removeSelected);
         key(java.awt.event.KeyEvent.VK_F2, 0, this::renameSelected);
+        int ctrl = java.awt.Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        key(java.awt.event.KeyEvent.VK_C, ctrl, this::copySelected);
+        key(java.awt.event.KeyEvent.VK_V, ctrl, this::paste);
         key(java.awt.event.KeyEvent.VK_ENTER, 0, () -> {
             List<Point> p = pickedPoints();
             if (p.size() == 1) goTo(p.get(0));
@@ -136,12 +151,13 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         JPanel flowRow = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 0, 0));
         flowRow.setOpaque(false);
         flowRow.add(flowsButton);
-        com.intellij.ui.components.JBCheckBox allFlows = new com.intellij.ui.components.JBCheckBox("All Flows", store.isAllFlows());
-        allFlows.setOpaque(false);
-        allFlows.setToolTipText("On: the points of every flow. Off: only the active flow's (and points of no flow)");
-        allFlows.addActionListener(e -> store.setAllFlows(allFlows.isSelected()));
-        allFlows.setBorder(JBUI.Borders.emptyLeft(10));
+        allFlows.setOn(debug.isAllFlows());
+        debug.addListener(debugChanged);
+        flowRow.add(javax.swing.Box.createHorizontalStrut(JBUI.scale(6)));
         flowRow.add(allFlows);
+        flowRow.add(javax.swing.Box.createHorizontalStrut(JBUI.scale(6)));
+        flowRow.add(FlowButton.toggle(AllIcons.Actions.GroupByFile,
+                "<b>By File</b>: each file's points under the file's name (off: the points one by one)", store.isByFile(), store::setByFile));
         flowRow.setBorder(JBUI.Borders.emptyBottom(6));
         JPanel top = new JPanel(new BorderLayout());
         top.add(flowRow, BorderLayout.NORTH);
@@ -165,7 +181,15 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
             @Override public void breakpointRemoved(@NotNull XBreakpoint<?> b) { syncLater(); }
             @Override public void breakpointChanged(@NotNull XBreakpoint<?> b) { syncLater(); }
         });
+        shownFlow = flows.getActiveFlowName();
         FlowPointSync.importFromIde(project);
+        // the active flow's group (made when it has none), its points on and the other flows' off
+        applying = true;
+        try {
+            FlowPointSync.flowSwitched(project, shownFlow);
+        } finally {
+            applying = false;
+        }
         reload();
     }
 
@@ -173,7 +197,35 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
 
     private void flowSwitched() {
         showFlowName();
-        if (!store.isAllFlows()) reloadLater(); // another flow: its points
+        String now = flows.getActiveFlowName();
+        if (now.equals(shownFlow)) return;
+        shownFlow = now;
+        // another flow: its active group (or a new one), its points on and the other flows' off
+        applying = true;
+        try {
+            FlowPointSync.flowSwitched(project, now);
+        } finally {
+            applying = false;
+        }
+        reloadLater();
+    }
+
+    /** All Flows was turned on or off here or in Debug Data. */
+    private void allFlowsChanged() {
+        if (project.isDisposed() || allFlows.isSelected() == debug.isAllFlows()) return;
+        allFlows.setOn(debug.isAllFlows());
+        reloadLater();
+    }
+
+    /** The flow a row is in: its flow row's (All Flows on), else the active flow. */
+    private String flowAt(@Nullable DefaultMutableTreeNode n) {
+        FlowRow f = n == null ? null : flowRowOf(n);
+        return f != null && !f.flow().isEmpty() ? f.flow() : flows.getActiveFlowName();
+    }
+
+    private String pickedFlow() {
+        TreePath p = tree.getSelectionPath();
+        return flowAt(p == null ? null : (DefaultMutableTreeNode) p.getLastPathComponent());
     }
 
     private void flowRenamed(String old, String now) {
@@ -224,7 +276,8 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
             CheckedTreeNode root = new CheckedTreeNode();
             String active = flows.getActiveFlowName();
             List<CheckedTreeNode> boxes = new ArrayList<>();
-            if (store.isAllFlows()) {
+            Map<String, CheckedTreeNode> files = new HashMap<>();
+            if (debug.isAllFlows()) {
                 // Flow › Groups › points: each flow's points under it, the points of every flow last
                 List<String> names = new ArrayList<>(flows.getFlowNames());
                 for (Point p : store.points()) if (!flowOf(p).isEmpty() && !names.contains(flowOf(p))) names.add(flowOf(p));
@@ -232,16 +285,17 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
                 for (String flow : names) {
                     CheckedTreeNode fr = new CheckedTreeNode(new FlowRow(flow));
                     Map<String, CheckedTreeNode> made = new HashMap<>();
-                    if (flow.isEmpty()) { // groups no point is in yet
-                        for (String g : store.groups()) {
-                            if (store.points().stream().noneMatch(x -> FlowDebugStore.within(x.group, g))) groupNode(fr, g, made);
+                    for (String g : store.groups()) { // the flow's groups (empty ones too); older groups of no flow: under every flow
+                        String of = store.flowOfGroup(g);
+                        if (of.equals(flow) && (!flow.isEmpty() || store.points().stream().noneMatch(x -> FlowDebugStore.within(x.group, g)))) {
+                            groupNode(fr, g, made);
                         }
                     }
                     for (Point p : store.points()) {
                         if (!flowOf(p).equals(flow)) continue;
                         CheckedTreeNode n = new CheckedTreeNode(p);
                         n.setChecked(p.enabled);
-                        (p.group.isEmpty() ? fr : groupNode(fr, p.group, made)).add(n);
+                        place(p.group.isEmpty() ? fr : groupNode(fr, p.group, made), n, p, flow, files);
                     }
                     boxes.addAll(made.values());
                     if (fr.getChildCount() > 0 || flow.equals(active)) {
@@ -251,17 +305,21 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
                 }
             } else {
                 Map<String, CheckedTreeNode> made = new HashMap<>();
-                for (String g : store.groups()) groupNode(root, g, made);
+                for (String g : store.groups()) { // the active flow's groups (and the ones of no flow)
+                    String of = store.flowOfGroup(g);
+                    if (of.isEmpty() || of.equals(active)) groupNode(root, g, made);
+                }
                 for (Point p : store.points()) {
                     String of = flowOf(p);
                     if (!of.isEmpty() && !of.equals(active)) continue; // All Flows off: this flow's points
                     CheckedTreeNode n = new CheckedTreeNode(p);
                     n.setChecked(p.enabled);
-                    (p.group.isEmpty() ? root : groupNode(root, p.group, made)).add(n);
+                    place(p.group.isEmpty() ? root : groupNode(root, p.group, made), n, p, active, files);
                 }
                 boxes.addAll(made.values());
             }
-            // a group's (or flow's) box: on when every point in it is
+            boxes.addAll(files.values());
+            // a group's (or flow's, or file's) box: on when every point in it is
             for (CheckedTreeNode g : boxes) g.setChecked(allOn(g));
             tree.setModel(new DefaultTreeModel(root));
             Set<String> open = store.getOpenRows();
@@ -270,7 +328,7 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
             while (rows.hasMoreElements()) {
                 DefaultMutableTreeNode n = (DefaultMutableTreeNode) rows.nextElement();
                 String k = rowKey(n);
-                if (k != null && open.contains(k)) toOpen.add(new TreePath(n.getPath()));
+                if (k != null && open.contains(k) || n.getUserObject() instanceof FileRow) toOpen.add(new TreePath(n.getPath()));
             }
             for (TreePath tp : toOpen) tree.expandPath(tp);
             List<TreePath> again = new ArrayList<>();
@@ -283,7 +341,7 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
             int on = 0, gone = 0;
             for (Point p : store.points()) {
                 if (p.enabled) on++;
-                if (FlowPointSync.breakpointOf(project, p) == null) gone++;
+                if (!p.parked && FlowPointSync.breakpointOf(project, p) == null) gone++;
             }
             int n = store.points().size();
             status.setText(n == 0 ? "Breakpoints you add in the editor show up here."
@@ -292,6 +350,23 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         } finally {
             reloading = false;
         }
+    }
+
+    /** A point into its group (or flow): By File on, under its file's row there (made the first time). */
+    private void place(CheckedTreeNode parent, CheckedTreeNode n, Point p, String flow, Map<String, CheckedTreeNode> files) {
+        if (!store.isByFile()) {
+            parent.add(n);
+            return;
+        }
+        String group = parent.getUserObject() instanceof GroupRow g ? g.path() : "";
+        String k = flow + "|" + group + "|" + p.fileName;
+        CheckedTreeNode file = files.get(k);
+        if (file == null) {
+            file = new CheckedTreeNode(new FileRow(flow, group, p.fileName));
+            parent.add(file);
+            files.put(k, file);
+        }
+        file.add(n);
     }
 
     private static boolean allOn(DefaultMutableTreeNode g) {
@@ -395,6 +470,11 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         return p != null && ((DefaultMutableTreeNode) p.getLastPathComponent()).getUserObject() instanceof GroupRow g ? g : null;
     }
 
+    private @Nullable FlowRow pickedFlowRow() {
+        TreePath p = tree.getSelectionPath();
+        return p != null && ((DefaultMutableTreeNode) p.getLastPathComponent()).getUserObject() instanceof FlowRow f ? f : null;
+    }
+
     private @Nullable Point pickedPoint() {
         TreePath p = tree.getSelectionPath();
         return p != null && ((DefaultMutableTreeNode) p.getLastPathComponent()).getUserObject() instanceof Point pt ? pt : null;
@@ -431,7 +511,7 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         if (g != null) {
             ApplicationManager.getApplication().invokeLater(() -> {
                 FlowPointSync.importFromIde(project);
-                Point p = store.at(file.getUrl(), line0 + 1);
+                Point p = store.forLine(file.getUrl(), line0 + 1, flows.getActiveFlowName());
                 if (p != null) store.moveTo(List.of(p), g.path(), null);
             });
         }
@@ -446,7 +526,9 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         String leaf = name.strip().replace(FlowDebugStore.SEP, "-");
         String path = parent.isEmpty() ? leaf : parent + FlowDebugStore.SEP + leaf;
         List<Point> picked = pickedPoints();
+        String flow = pickedFlow();
         store.addGroup(path);
+        store.setGroupFlow(path, flow);
         if (in == null && !picked.isEmpty()) store.moveTo(picked, path, null);
         Set<String> rows = store.getOpenRows();
         if (!parent.isEmpty()) rows.add(parent);
@@ -593,8 +675,8 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
             VirtualFile f = FlowPointSync.fileOf(project, p);
             if (f != null) p.fileUrl = f.getUrl();
             else missing++;
-            Point there = store.at(p.fileUrl, p.line);
-            if (there != null) { // the same line is a point already: it takes the file's group, name and where values go
+            Point there = store.at(p.fileUrl, p.line, p.flow);
+            if (there != null) { // the same line is a point of that flow already: it takes the file's group, name and where values go
                 store.moveTo(List.of(there), p.group, null);
                 if (!p.name.isBlank()) store.setName(there, p.name);
                 store.setTarget(List.of(there), p.targetFlow, p.targetGroup);
@@ -612,6 +694,111 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         reload();
         status.setText("Imported " + points.size() + (points.size() == 1 ? " point" : " points")
                 + (missing > 0 ? " (" + missing + " in files this project doesn't have)." : "."));
+    }
+
+    // ---------- copy and paste ----------
+
+    /**
+     * Copies the picked points (a picked group: its points, with its sub-groups) to the clipboard, in the Export
+     * file's form: paste them in another group or flow, or in another project.
+     */
+    private void copySelected() {
+        List<Point> picked = pickedPoints();
+        if (picked.isEmpty()) {
+            status.setText("Pick points (or a group) to copy.");
+            return;
+        }
+        GroupRow g = pickedGroup();
+        List<Point> copies = new ArrayList<>();
+        java.util.Set<String> groups = new java.util.LinkedHashSet<>();
+        for (Point p : picked) {
+            Point c = copyOf(p);
+            // in a picked group: its place under the group (the group too); else no group (they take the paste's)
+            c.group = g != null && FlowDebugStore.within(p.group, g.path())
+                    ? FlowDebugStore.leafOf(g.path()) + p.group.substring(g.path().length()) : "";
+            if (!c.group.isEmpty()) groups.add(c.group);
+            copies.add(c);
+        }
+        if (g != null) groups.add(FlowDebugStore.leafOf(g.path()));
+        com.intellij.openapi.ide.CopyPasteManager.getInstance().setContents(
+                new java.awt.datatransfer.StringSelection(FlowPointStore.toJson(copies, new ArrayList<>(groups))));
+        status.setText("Copied " + (g != null ? "the group " + FlowDebugStore.leafOf(g.path()) + " (" + copies.size() + (copies.size() == 1 ? " point)" : " points)")
+                : copies.size() + (copies.size() == 1 ? " point" : " points")) + ": paste into a group or flow (Ctrl+V).");
+    }
+
+    private static Point copyOf(Point p) {
+        Point c = new Point();
+        c.fileUrl = p.fileUrl; c.path = p.path; c.fileName = p.fileName; c.line = p.line;
+        c.className = p.className; c.methodName = p.methodName; c.name = p.name; c.group = p.group;
+        c.enabled = p.enabled; c.targetFlow = p.targetFlow; c.targetGroup = p.targetGroup; c.flow = p.flow;
+        c.typeId = p.typeId; c.condition = p.condition; c.logExpression = p.logExpression; c.suspendPolicy = p.suspendPolicy;
+        c.logMessage = p.logMessage; c.logStack = p.logStack;
+        return c;
+    }
+
+    /**
+     * Pastes copied points into the picked group (else the flow's active group) of the picked flow (else the active
+     * one). A line that is a point already moves there (a line has one breakpoint).
+     */
+    private void paste() {
+        String text;
+        try {
+            Object o = com.intellij.openapi.ide.CopyPasteManager.getInstance().getContents(java.awt.datatransfer.DataFlavor.stringFlavor);
+            text = o instanceof String t ? t : null;
+        } catch (RuntimeException e) {
+            text = null;
+        }
+        List<String> groups = new ArrayList<>();
+        List<Point> points = text == null ? null : FlowPointStore.fromJson(text, groups);
+        if (points == null || points.isEmpty()) {
+            status.setText("The clipboard has no copied debugger points.");
+            return;
+        }
+        String flow = pickedFlow();
+        GroupRow picked = pickedGroup();
+        Point pickedPt = pickedPoint();
+        String into = picked != null ? picked.path() : pickedPt != null && !pickedPt.group.isEmpty() ? pickedPt.group : store.ensureActiveGroup(flow);
+        String base = into.isEmpty() ? "" : into + FlowDebugStore.SEP;
+        for (String g : groups) {
+            String path = base + g;
+            store.addGroup(path);
+            store.setGroupFlow(path, flow);
+        }
+        List<Point> added = new ArrayList<>();
+        int moved = 0;
+        for (Point p : points) {
+            VirtualFile f = FlowPointSync.fileOf(project, p);
+            if (f != null) p.fileUrl = f.getUrl();
+            p.flow = flow;
+            p.group = p.group.isEmpty() ? into : base + p.group;
+            Point there = store.at(p.fileUrl, p.line, flow);
+            if (there != null) { // a point of that flow already: it moves to the paste's group
+                store.moveTo(List.of(there), p.group, null);
+                if (there.name.isBlank() && !p.name.isBlank()) store.setName(there, p.name);
+                moved++;
+                continue;
+            }
+            added.add(p);
+        }
+        store.addAll(added);
+        applying = true;
+        try {
+            // only the active flow's points are on: pasted into another flow, they wait (off) until it is active
+            boolean activeFlow = flow.equals(flows.getActiveFlowName());
+            for (Point p : added) {
+                if (!activeFlow) { p.parked = true; store.setEnabled(p, false); } // made in the editor when its flow is active
+                else if (p.enabled && FlowPointSync.fileOf(project, p) != null) FlowPointSync.setEnabled(project, p, true);
+            }
+        } finally {
+            applying = false;
+        }
+        Set<String> rows = store.getOpenRows();
+        if (!into.isEmpty()) rows.add(into);
+        store.setOpenRows(rows);
+        reload();
+        status.setText("Pasted " + points.size() + (points.size() == 1 ? " point" : " points") + " into "
+                + (into.isEmpty() ? FlowDebugStore.get(project).title(flow) : FlowDebugStore.leafOf(into))
+                + (moved > 0 ? " (" + moved + " were points here already: moved)" : "") + ".");
     }
 
     private void moveSelected(int by) {
@@ -645,11 +832,18 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         java.util.function.BooleanSupplier group = () -> pickedGroup() != null;
         java.util.function.BooleanSupplier any = () -> !pickedPoints().isEmpty();
         g.add(item("Go to Line", AllIcons.Actions.EditSource, () -> { Point p = pickedPoint(); if (p != null) goTo(p); }, point));
+        g.add(item("Set as Active Flow", FlowTheme.ICON_FLOWS, () -> {
+            FlowRow f = pickedFlowRow();
+            int i = f == null ? -1 : flows.getFlowNames().indexOf(f.flow());
+            if (i >= 0) flows.switchFlow(i);
+        }, () -> pickedFlowRow() != null && !pickedFlowRow().flow().isEmpty() && !pickedFlowRow().flow().equals(flows.getActiveFlowName())));
         g.add(item("Set as Active Group", FlowTheme.ICON_FLOWS, () -> {
             GroupRow r = pickedGroup();
-            if (r != null) store.setActiveGroup(r.path());
-        }, () -> pickedGroup() != null && !pickedGroup().path().equals(store.getActiveGroup())));
-        g.add(item("Clear Active Group", null, () -> store.setActiveGroup(""), () -> !store.getActiveGroup().isEmpty()));
+            if (r != null) store.setActiveGroup(pickedFlow(), r.path());
+        }, () -> pickedGroup() != null && !pickedGroup().path().equals(store.getActiveGroup(pickedFlow()))));
+        g.addSeparator();
+        g.add(item("Copy  (Ctrl+C)", AllIcons.Actions.Copy, this::copySelected, any));
+        g.add(item("Paste  (Ctrl+V)", AllIcons.Actions.MenuPaste, this::paste, () -> true));
         g.add(item("Rename…  (F2)", AllIcons.Actions.Edit, this::renameSelected, () -> point.getAsBoolean() || group.getAsBoolean()));
         g.add(item("Store Data In…", FlowTheme.ICON_FLOWS, this::chooseTarget, any));
         g.add(item("Store Data in the Active Flow", null, () -> store.setTarget(pickedPoints(), "", ""), any));
@@ -746,7 +940,7 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
                 return true;
             }
             if (toFlow != null && !dragging.isEmpty()) store.setFlow(dragging, toFlow.flow());
-            String group = o instanceof GroupRow g ? g.path() : o instanceof Point pt ? pt.group : "";
+            String group = o instanceof GroupRow g ? g.path() : o instanceof Point pt ? pt.group : o instanceof FileRow fr ? fr.group() : "";
             Point before = o instanceof Point pt ? pt : null;
             if (draggingGroup != null) {
                 if (FlowDebugStore.within(group, draggingGroup.path())) return false;
@@ -786,9 +980,18 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
                 else if (active) r.append("   ● active flow", new SimpleTextAttributes(SimpleTextAttributes.STYLE_SMALLER, new com.intellij.ui.JBColor(0x2E8B3A, 0x6FC27B)));
                 return;
             }
+            if (o instanceof FileRow f) {
+                r.setIcon(com.intellij.openapi.fileTypes.FileTypeManager.getInstance().getFileTypeByFileName(f.fileName()).getIcon());
+                r.append(f.fileName(), SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES);
+                int n = ((DefaultMutableTreeNode) value).getChildCount();
+                r.append("   " + n + (n == 1 ? " point" : " points"), SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES);
+                return;
+            }
             if (o instanceof GroupRow g) {
                 r.setIcon(AllIcons.Nodes.Folder);
-                boolean active = g.path().equals(store.getActiveGroup());
+                // the active group of the active flow only (another flow's group becomes active when its flow is)
+                String in = flowAt((DefaultMutableTreeNode) value);
+                boolean active = in.equals(flows.getActiveFlowName()) && g.path().equals(store.getActiveGroup(in));
                 java.awt.Color green = new com.intellij.ui.JBColor(0x2E8B3A, 0x6FC27B);
                 r.append(FlowDebugStore.leafOf(g.path()), active ? new SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, green)
                         : SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES);
@@ -800,8 +1003,8 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
                 return;
             }
             if (!(o instanceof Point p)) return;
-            boolean gone = FlowPointSync.breakpointOf(project, p) == null;
-            r.setIcon(gone ? AllIcons.Debugger.Db_invalid_breakpoint : p.enabled ? AllIcons.Debugger.Db_set_breakpoint : AllIcons.Debugger.Db_disabled_breakpoint);
+            boolean gone = !p.parked && FlowPointSync.breakpointOf(project, p) == null;
+            r.setIcon(p.parked ? AllIcons.Debugger.Db_disabled_breakpoint : gone ? AllIcons.Debugger.Db_invalid_breakpoint : p.enabled ? AllIcons.Debugger.Db_set_breakpoint : AllIcons.Debugger.Db_disabled_breakpoint);
             boolean named = p.name != null && !p.name.isBlank();
             r.append(p.title(), p.enabled ? SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES : SimpleTextAttributes.GRAYED_BOLD_ATTRIBUTES);
             if (named) r.append("  " + p.where(), SimpleTextAttributes.REGULAR_ATTRIBUTES);
@@ -814,7 +1017,13 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
                 r.append("   → " + where, new SimpleTextAttributes(SimpleTextAttributes.STYLE_PLAIN, new com.intellij.ui.JBColor(0x2E8B3A, 0x6FC27B)));
             }
             if (gone) r.append("   breakpoint removed · turn on to make it again", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES);
+            if (p.parked) r.append("   hidden from the editor until its flow is active", SimpleTextAttributes.GRAYED_ITALIC_ATTRIBUTES);
         }
+    }
+
+    private void allFlowsTurned(boolean on) {
+        FlowDebugStore.get(project).setAllFlows(on);
+        reloadLater(); // the button is already on / off: the listener sees no change, so the list is shown again here
     }
 
     @Override
@@ -822,5 +1031,6 @@ public final class FlowPointsPanel extends JPanel implements Disposable {
         store.removeListener(onChange);
         flows.removeListener(flowsChanged);
         flows.removeRenameListener(renamed);
+        debug.removeListener(debugChanged);
     }
 }

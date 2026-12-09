@@ -81,6 +81,20 @@ public final class FlowPopupMenu {
         Dimension pref = list.getPreferredSize();
         panel.setPreferredSize(new Dimension(Math.max(JBUI.scale(260), pref.width + JBUI.scale(8)), pref.height + JBUI.scale(2)));
         if (rightAligned) x = owner.getWidth() - panel.getPreferredSize().width; // its right edge at the owner's right edge
+        // never past the screen's right edge (a button at a window's right end): moved left to fit
+        if (owner.isShowing()) {
+            java.awt.GraphicsConfiguration gc = owner.getGraphicsConfiguration();
+            if (gc != null) {
+                java.awt.Rectangle screen = gc.getBounds();
+                java.awt.Insets in = java.awt.Toolkit.getDefaultToolkit().getScreenInsets(gc);
+                int right = screen.x + screen.width - in.right - JBUI.scale(4);
+                int left = screen.x + in.left;
+                int at = owner.getLocationOnScreen().x + x;
+                int w = panel.getPreferredSize().width;
+                if (at + w > right) x -= at + w - right;
+                if (owner.getLocationOnScreen().x + x < left) x += left - (owner.getLocationOnScreen().x + x);
+            }
+        }
 
         JBPopup popup = JBPopupFactory.getInstance().createComponentPopupBuilder(panel, list)
                 .setRequestFocus(true)

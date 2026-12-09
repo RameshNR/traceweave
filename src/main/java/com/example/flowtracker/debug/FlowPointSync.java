@@ -54,9 +54,16 @@ public final class FlowPointSync {
     public static void importFromIde(Project project) {
         FlowPointStore store = FlowPointStore.get(project);
         List<Point> added = new ArrayList<>();
+        // the first time: the breakpoints the project already had go into one group (a sub-group per type), turned
+        // off and in no flow, so they don't stop the debugger until the user turns them on or moves them into a flow
+        boolean existing = store.firstRead();
+        store.setFirstReadDone();
+        String active = com.example.flowtracker.model.FlowStore.get(project).getActiveFlowName();
         for (XLineBreakpoint<?> b : lineBreakpoints(project)) {
-            Point p = store.at(b.getFileUrl(), b.getLine() + 1);
+            // the active flow's point at the line (another flow's point there is that flow's: not touched)
+            Point p = existing ? store.at(b.getFileUrl(), b.getLine() + 1) : store.forLine(b.getFileUrl(), b.getLine() + 1, active);
             if (p != null) {
+                if (p.parked) p.parked = false; // its breakpoint is back
                 if (p.enabled != b.isEnabled()) store.setEnabled(p, b.isEnabled());
                 continue;
             }
@@ -64,12 +71,96 @@ public final class FlowPointSync {
             p.fileUrl = b.getFileUrl();
             p.line = b.getLine() + 1;
             p.enabled = b.isEnabled();
-            p.flow = com.example.flowtracker.model.FlowStore.get(project).getActiveFlowName(); // the flow it was added in
-            p.group = store.getActiveGroup(); // into the active group
+            if (existing) {
+                String type = b.getType().getTitle();
+                p.group = FlowPointStore.EXISTING + com.example.flowtracker.model.FlowDebugStore.SEP
+                        + (type == null || type.isBlank() ? "Line Breakpoints" : type.replace(com.example.flowtracker.model.FlowDebugStore.SEP, "-"));
+                p.flow = "";
+                p.enabled = false;
+                if (b.isEnabled()) b.setEnabled(false);
+            } else {
+                p.flow = active; // the flow it was added in
+                p.group = store.ensureActiveGroup(p.flow); // into the flow's active group (made when it has none)
+            }
             describe(project, p);
             added.add(p);
         }
         store.addAll(added);
+    }
+
+    /**
+     * Another flow is active: it gets its active group (the one it had, or a new one), and only its points' breakpoints
+     * are on: the other flows' points are turned off (points of every flow stay as they are).
+     */
+    public static void flowSwitched(Project project, String flow) {
+        FlowPointStore store = FlowPointStore.get(project);
+        store.ensureActiveGroup(flow);
+        // first the other flows' points leave the editor (their settings kept)...
+        for (Point p : store.points()) {
+            if (p.flow.isEmpty() || p.flow.equals(flow) || p.parked) continue;
+            XLineBreakpoint<?> b = breakpointOf(project, p);
+            if (b == null) continue; // removed by the user: stays removed
+            boolean shared = store.forLine(p.fileUrl, p.line, flow) != null; // the line is the active flow's point too
+            park(project, p, b, !shared);
+        }
+        // ...then the active flow's come back, on
+        for (Point p : store.points()) {
+            if (!p.flow.equals(flow)) continue;
+            XLineBreakpoint<?> b = breakpointOf(project, p);
+            if (p.parked) unpark(project, p);
+            else if (b != null && (!b.isEnabled() || !p.enabled)) setEnabled(project, p, true);
+        }
+    }
+
+    /** Takes a point's breakpoint out of the editor, keeping its settings to make it again. */
+    static void park(Project project, Point p, XLineBreakpoint<?> b, boolean remove) {
+        p.typeId = b.getType().getId();
+        com.intellij.xdebugger.XExpression c = b.getConditionExpression();
+        p.condition = c == null ? "" : c.getExpression();
+        com.intellij.xdebugger.XExpression l = b.getLogExpressionObject();
+        p.logExpression = l == null ? "" : l.getExpression();
+        p.suspendPolicy = b.getSuspendPolicy().name();
+        p.logMessage = b.isLogMessage();
+        p.logStack = b.isLogStack();
+        p.parked = true;
+        FlowPointStore.get(project).setEnabled(p, false);
+        if (remove) ApplicationManager.getApplication().runWriteAction(() -> manager(project).removeBreakpoint(b));
+    }
+
+    /** Makes a parked point's breakpoint again, on, with the settings it had. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void unpark(Project project, Point p) {
+        p.parked = false;
+        FlowPointStore store = FlowPointStore.get(project);
+        VirtualFile file = fileOf(project, p);
+        if (file == null) { store.setEnabled(p, true); return; }
+        if (!p.fileUrl.equals(file.getUrl())) p.fileUrl = file.getUrl();
+        if (breakpointOf(project, p) != null) { setEnabled(project, p, true); return; }
+        com.intellij.xdebugger.breakpoints.XLineBreakpointType type = null;
+        for (com.intellij.xdebugger.breakpoints.XBreakpointType<?, ?> t : com.intellij.xdebugger.breakpoints.XBreakpointType.EXTENSION_POINT_NAME.getExtensionList()) {
+            if (t.getId().equals(p.typeId) && t instanceof com.intellij.xdebugger.breakpoints.XLineBreakpointType<?> lt) type = lt;
+        }
+        if (type == null) { // its type is unknown: a plain breakpoint at the line
+            store.setEnabled(p, true);
+            XDebuggerUtil.getInstance().toggleLineBreakpoint(project, file, p.line - 1);
+            return;
+        }
+        com.intellij.xdebugger.breakpoints.XLineBreakpointType t = type;
+        ApplicationManager.getApplication().runWriteAction(() -> {
+            XLineBreakpoint<?> b = manager(project).addLineBreakpoint(t, p.fileUrl, p.line - 1, t.createBreakpointProperties(file, p.line - 1));
+            XDebuggerUtil u = XDebuggerUtil.getInstance();
+            if (!p.condition.isEmpty()) b.setConditionExpression(u.createExpression(p.condition, null, null, com.intellij.xdebugger.evaluation.EvaluationMode.EXPRESSION));
+            if (!p.logExpression.isEmpty()) b.setLogExpressionObject(u.createExpression(p.logExpression, null, null, com.intellij.xdebugger.evaluation.EvaluationMode.EXPRESSION));
+            try {
+                if (!p.suspendPolicy.isEmpty()) b.setSuspendPolicy(com.intellij.xdebugger.breakpoints.SuspendPolicy.valueOf(p.suspendPolicy));
+            } catch (IllegalArgumentException unknown) {
+                // keep the default
+            }
+            b.setLogMessage(p.logMessage);
+            b.setLogStack(p.logStack);
+            b.setEnabled(true);
+        });
+        store.setEnabled(p, true);
     }
 
     /** The point's file name, path from the project, class and method. */
@@ -102,6 +193,15 @@ public final class FlowPointSync {
 
     /** Turns a point on (its breakpoint on, made again when it was removed) or off (its breakpoint off). */
     public static void setEnabled(Project project, Point p, boolean on) {
+        String active = com.example.flowtracker.model.FlowStore.get(project).getActiveFlowName();
+        if (!p.flow.isEmpty() && !p.flow.equals(active)) { // another flow's point: its breakpoint waits for its flow
+            FlowPointStore.get(project).setEnabled(p, on);
+            return;
+        }
+        if (p.parked) {
+            if (on) unpark(project, p); // turned on by hand: its breakpoint comes back with its settings
+            return;
+        }
         FlowPointStore.get(project).setEnabled(p, on);
         XLineBreakpoint<?> b = breakpointOf(project, p);
         if (b != null) {
